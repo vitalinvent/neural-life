@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#07111d">
+  <title>Neural Aquarium — Live Lab</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/assets/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/" aria-label="Neural Aquarium">
+      <span class="brand-mark"><span></span><span></span><span></span><span></span></span>
+      <span><strong>NEURAL <em>AQUARIUM</em></strong><small>EVOLUTION LAB <i>0.2</i></small></span>
+    </a>
+    <div class="top-stats">
+      <div class="stat"><small>ПОКОЛЕНИЕ</small><b id="generation">0</b></div>
+      <div class="stat"><small>ЖИВЫЕ</small><b id="alive">0</b></div>
+      <div class="stat"><small>РАЗМЕР ПОЛЯ</small><b id="dimensions">—</b></div>
+      <div class="stat"><small>ШАГ / СЕК</small><b id="actual-tps">—</b></div>
+      <span id="run-status" class="status-pill">ПАУЗА</span>
+      <span id="backend-status" class="backend-pill">CPU</span>
+    </div>
+    <div class="top-actions">
+      <button id="hide-ui" class="icon-button" title="Скрыть интерфейс (F)" aria-label="Скрыть интерфейс">◉</button>
+      <button id="settings-toggle" class="icon-button" title="Параметры аквариума" aria-label="Настройки">☷</button>
+    </div>
+  </header>
+
+  <main id="stage" class="stage">
+    <canvas id="aquarium" aria-label="Поле нейронного аквариума"></canvas>
+    <div id="canvas-overlay" class="canvas-overlay">Загрузка вычислительного поля…</div>
+    <div class="canvas-vignette"></div>
+
+    <section id="quickbar" class="floating-panel quickbar">
+      <div class="quickbar-top"><span class="live-dot"></span><span>СИМУЛЯЦИЯ</span><button id="minimize-quickbar" class="tiny-icon" title="Свернуть панель">−</button></div>
+      <div id="quickbar-body">
+        <div class="button-row">
+          <button id="start-btn" class="action primary"><span>▶</span> Старт</button>
+          <button id="pause-btn" class="action"><span>Ⅱ</span> Пауза</button>
+          <button id="step-btn" class="action icon-action" title="Один шаг">↦</button>
+        </div>
+        <div class="button-row secondary-row">
+          <button id="stop-btn" class="action subtle" title="Остановить и сохранить полный dump">■ Dump</button>
+          <button id="record-btn" class="action subtle">● Видео</button>
+          <button id="save-btn" class="action subtle">Сохранить</button>
+          <button id="load-btn" class="action subtle">Загрузить</button>
+        </div>
+        <div class="quick-speed">
+          <div><span>СКОРОСТЬ ЭВОЛЮЦИИ</span><b><output id="tps-value">8.0</output> <small>gen/s</small></b></div>
+          <input id="tps" type="range" min="0.1" max="60" step="0.1" value="8">
+        </div>
+      </div>
+    </section>
+
+    <div class="view-tools floating-panel">
+      <button id="zoom-out" title="Уменьшить">−</button><span id="zoom-label">100%</span><button id="zoom-in" title="Увеличить">+</button><i></i><button id="fit-view" title="Вписать поле">⌗</button>
+    </div>
+
+    <aside class="inspector floating-panel" id="inspector" hidden>
+      <div class="panel-heading"><div><span class="eyebrow">CELL INSPECTOR</span><h2 id="cell-id">Клетка #—</h2></div><button id="close-inspector" class="tiny-icon">×</button></div>
+      <div class="cell-status-line"><span id="cell-state-dot" class="live-dot"></span><span id="cell-state-label">—</span><span class="mono" id="cell-coords">—</span></div>
+      <div class="metric-grid">
+        <div class="metric"><small>ВОЗРАСТ</small><b id="cell-age">—</b></div>
+        <div class="metric"><small>ЭНЕРГИЯ</small><b id="cell-energy">—</b></div>
+        <div class="metric"><small>ПАРАМЕТРЫ</small><b id="cell-weights-count">—</b></div>
+        <div class="metric"><small>СРЕДНИЙ |ВЕС|</small><b id="weight-mean">—</b></div>
+      </div>
+      <div class="data-row"><span>Минимальный вес</span><b id="weight-min">—</b></div>
+      <div class="data-row"><span>Максимальный вес</span><b id="weight-max">—</b></div>
+      <h3>ВНУТРЕННЯЯ ПАМЯТЬ</h3><div id="memory-values" class="vector"></div>
+      <h3>ПЕРВЫЕ 64 ВЕСА</h3><div id="weight-values" class="weight-list"></div>
+    </aside>
+
+    <div class="bottom-hud">
+      <div class="hud-left"><span class="key-hint">ЛКМ</span> выбрать клетку <span class="key-hint">СКРОЛЛ</span> масштаб <span class="key-hint">ПЕРЕТАСКИВАНИЕ</span> перемещение</div>
+      <div class="hud-right"><span id="fps-label">КАДРЫ UI: —</span><span id="step-time">ШАГ: —</span><span id="memory-label">МОДЕЛИ: —</span></div>
+    </div>
+  </main>
+
+  <aside class="settings-drawer" id="settings-drawer" aria-hidden="true">
+    <div class="drawer-head"><div><span class="eyebrow">CONTROL CENTER</span><h2>Параметры аквариума</h2><p>Изменения эволюции применяются без остановки расчёта.</p></div><button id="settings-close" class="icon-button">×</button></div>
+    <section class="settings-section">
+      <div class="section-title"><span>01</span><h3>ДИНАМИКА ЭВОЛЮЦИИ</h3><em>LIVE</em></div>
+      <label class="range-label"><span>Скорость поколений</span><output id="tps-drawer-value">8.0 gen/s</output><input id="tps-drawer" type="range" min="0.1" max="60" step="0.1" value="8"></label>
+      <label class="range-label"><span>Доля мутирующих весов</span><output id="mutation-value">0.10%</output><input id="mutation" type="range" min="0" max="0.02" step="0.0001" value="0.001"></label>
+      <label class="range-label"><span>Сила мутации</span><output id="mutation-strength-value">0.12</output><input id="mutation-strength" type="range" min="0" max="1" step="0.01" value="0.12"></label>
+      <label class="range-label"><span>Порог выживания</span><output id="survival-value">−0.88</output><input id="survival" type="range" min="-1" max="1" step="0.01" value="-0.88"></label>
+      <label class="range-label"><span>Порог размножения</span><output id="birth-value">0.65</output><input id="birth" type="range" min="0" max="1" step="0.01" value="0.65"></label>
+      <label class="range-label"><span>Расход энергии</span><output id="drain-value">0.0015</output><input id="drain" type="range" min="0" max="0.02" step="0.0001" value="0.0015"></label>
+      <label class="range-label"><span>Восстановление энергии</span><output id="recovery-value">0.00015</output><input id="recovery" type="range" min="0" max="0.005" step="0.00005" value="0.00015"></label>
+      <label class="field-label">CPU workers<input id="workers" type="number" min="1" max="128" value="16"></label>
+      <button id="apply-runtime" class="full-button">Применить параметры</button>
+    </section>
+    <section class="settings-section">
+      <div class="section-title"><span>02</span><h3>НОВОЕ ПОЛЕ</h3></div>
+      <div class="preset-row"><button data-grid="256">256²</button><button data-grid="512">512²</button><button data-grid="768">768²</button><button data-grid="1024">1024²</button></div>
+      <div class="two-cols"><label class="field-label">Ширина<input id="grid-width" type="number" min="4" max="1024" value="256"></label><label class="field-label">Высота<input id="grid-height" type="number" min="4" max="1024" value="256"></label></div>
+      <label class="range-label"><span>Начальная плотность</span><output id="density-value">18%</output><input id="density" type="range" min="0" max="1" step="0.01" value="0.18"></label>
+      <label class="field-label">Seed<input id="seed" type="number" value="42"></label>
+      <button id="reset-btn" class="full-button danger">Создать новое поле</button>
+      <p class="note">Новое поле заменит текущее. Сохрани checkpoint перед сбросом. На RTX 3050 6 ГБ начни с 512×512; 768×768 и 1024×1024 могут потребовать снижения GPU batch или перехода на CPU.</p>
+    </section>
+    <section class="settings-section">
+      <div class="section-title"><span>03</span><h3>ВНЕШНИЙ ВИД</h3></div>
+      <label class="field-label">Цвет живых клеток<input id="alive-color" type="color" value="#5ee7c4"></label>
+      <label class="field-label">Цвет спящих клеток<input id="dead-color" type="color" value="#122638"></label>
+      <label class="range-label"><span>Свечение живых клеток</span><output id="glow-value">35%</output><input id="glow" type="range" min="0" max="1" step="0.05" value="0.35"></label>
+      <label class="check-label"><input id="energy-color" type="checkbox" checked> Цвет отражает уровень энергии</label>
+      <label class="check-label"><input id="grid-lines" type="checkbox" checked> Линии сетки</label>
+    </section>
+    <section class="settings-section">
+      <div class="section-title"><span>04</span><h3>СИСТЕМА</h3></div>
+      <div class="system-line"><span>Вычислительный backend</span><b id="backend-detail">CPU</b></div>
+      <div class="system-line"><span>GPU</span><b id="gpu-device">не обнаружен</b></div>
+      <div class="system-line"><span>Точность GPU</span><b id="gpu-precision">—</b></div>
+      <div class="system-line"><span>Модель / клетку</span><b id="model-size">—</b></div>
+      <div class="system-line"><span>Веса в RAM</span><b id="model-total">—</b></div>
+      <div class="system-line"><span>Последний шаг</span><b id="step-detail">—</b></div>
+      <div class="system-line"><span>Workers</span><b id="worker-count">—</b></div>
+      <p id="gpu-warning" class="note warning" hidden></p>
+    </section>
+  </aside>
+  <div class="drawer-backdrop" id="drawer-backdrop"></div>
+  <div class="toast" id="toast" role="status"></div>
+  <script src="/assets/app.js" defer></script>
+</body>
+</html>

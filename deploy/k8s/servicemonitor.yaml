@@ -1,0 +1,18 @@
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: neural-life
+  namespace: monitoring
+  labels:
+    release: kube-prometheus-stack
+spec:
+  namespaceSelector:
+    matchNames:
+      - life
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: neural-life
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: 15s

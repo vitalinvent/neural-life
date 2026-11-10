@@ -1,0 +1,10 @@
+/bin/
+/checkpoints/
+*.nlc
+*.tmp
+*.log
+.env
+.DS_Store
+
+/neural-life
+**/__pycache__/

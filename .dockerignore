@@ -1,0 +1,11 @@
+.git
+.gitignore
+*.log
+checkpoints
+*.nlc
+*.tmp
+.DS_Store
+
+.env
+**/__pycache__
+/neural-life

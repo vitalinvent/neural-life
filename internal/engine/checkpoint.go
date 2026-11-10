@@ -1,0 +1,352 @@
+package engine
+
+import (
+	"bufio"
+	"compress/gzip"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+const checkpointVersion uint16 = 1
+const stateRecordBytes = 1 + 4 + 4 + 16*4
+
+type checkpointHeader struct {
+	Version     uint16 `json:"version"`
+	InputSize   int    `json:"inputSize"`
+	HiddenSize  int    `json:"hiddenSize"`
+	OutputSize  int    `json:"outputSize"`
+	WeightCount int    `json:"weightCount"`
+	Config      Config `json:"config"`
+	Generation  uint64 `json:"generation"`
+}
+
+func SafeCheckpointName(name string) (string, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return "", errors.New("checkpoint name is required")
+	}
+	if len(name) > 64 {
+		return "", errors.New("checkpoint name must be at most 64 characters")
+	}
+	for _, r := range name {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_' || r == '.') {
+			return "", errors.New("checkpoint name may contain only letters, digits, dot, dash and underscore")
+		}
+	}
+	if name == "." || name == ".." {
+		return "", errors.New("invalid checkpoint name")
+	}
+	return name, nil
+}
+
+func (e *Engine) SaveCheckpoint(dir, name string) (string, error) {
+	e.checkpointMu.Lock()
+	defer e.checkpointMu.Unlock()
+	e.Pause()
+	safe, err := SafeCheckpointName(name)
+	if err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return "", fmt.Errorf("create checkpoint directory: %w", err)
+	}
+	path := filepath.Join(dir, safe+".nlc")
+	tmp := path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o640)
+	if err != nil {
+		return "", fmt.Errorf("create checkpoint: %w", err)
+	}
+	ok := false
+	defer func() {
+		_ = f.Close()
+		if !ok {
+			_ = os.Remove(tmp)
+		}
+	}()
+
+	e.mu.RLock()
+	header := checkpointHeader{Version: checkpointVersion, InputSize: InputSize, HiddenSize: HiddenSize, OutputSize: OutputSize, WeightCount: WeightCount, Config: e.cfg, Generation: e.generation}
+	states := e.states
+	weights := e.weights
+	meta, err := json.Marshal(header)
+	if err != nil {
+		e.mu.RUnlock()
+		return "", err
+	}
+	if len(meta) > 1<<20 {
+		e.mu.RUnlock()
+		return "", errors.New("checkpoint metadata too large")
+	}
+	if _, err = f.Write([]byte("NLCK")); err == nil {
+		var b [6]byte
+		binary.LittleEndian.PutUint16(b[:2], checkpointVersion)
+		binary.LittleEndian.PutUint32(b[2:], uint32(len(meta)))
+		_, err = f.Write(b[:])
+	}
+	if err == nil {
+		_, err = f.Write(meta)
+	}
+	if err != nil {
+		e.mu.RUnlock()
+		return "", fmt.Errorf("write checkpoint header: %w", err)
+	}
+	gz := gzip.NewWriter(f)
+	bw := bufio.NewWriterSize(gz, 1<<20)
+	buf := make([]byte, 1<<20)
+	used := 0
+	flush := func() error {
+		if used == 0 {
+			return nil
+		}
+		_, er := bw.Write(buf[:used])
+		used = 0
+		return er
+	}
+	for _, s := range states {
+		if used+stateRecordBytes > len(buf) {
+			if err = flush(); err != nil {
+				break
+			}
+		}
+		buf[used] = 0
+		if s.Alive {
+			buf[used] = 1
+		}
+		binary.LittleEndian.PutUint32(buf[used+1:], math.Float32bits(s.Energy))
+		binary.LittleEndian.PutUint32(buf[used+5:], s.Age)
+		p := used + 9
+		for _, v := range s.Memory {
+			binary.LittleEndian.PutUint32(buf[p:], math.Float32bits(v))
+			p += 4
+		}
+		used += stateRecordBytes
+	}
+	if err == nil {
+		err = flush()
+	}
+	// Store the dense per-cell neural parameters as little-endian float32 values.
+	const floatsPerChunk = (1 << 20) / 4
+	for off := 0; err == nil && off < len(weights); off += floatsPerChunk {
+		end := off + floatsPerChunk
+		if end > len(weights) {
+			end = len(weights)
+		}
+		b := make([]byte, (end-off)*4)
+		for i, v := range weights[off:end] {
+			binary.LittleEndian.PutUint32(b[i*4:], math.Float32bits(v))
+		}
+		_, err = bw.Write(b)
+	}
+	if err == nil {
+		err = bw.Flush()
+	}
+	if closeErr := gz.Close(); err == nil {
+		err = closeErr
+	}
+	e.mu.RUnlock()
+	if err != nil {
+		return "", fmt.Errorf("write checkpoint payload: %w", err)
+	}
+	if err = f.Sync(); err != nil {
+		return "", fmt.Errorf("sync checkpoint: %w", err)
+	}
+	if err = f.Close(); err != nil {
+		return "", fmt.Errorf("close checkpoint: %w", err)
+	}
+	if err = os.Rename(tmp, path); err != nil {
+		return "", fmt.Errorf("commit checkpoint: %w", err)
+	}
+	if d, openErr := os.Open(dir); openErr == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	ok = true
+	return path, nil
+}
+
+// normalizeCheckpointConfig supplies defaults for fields added after the v0.1
+// checkpoint format. It checks key presence, not zero values, so a user can
+// intentionally persist settings such as mutationStrength=0 or energyDrain=0.
+func normalizeCheckpointConfig(meta []byte, cfg Config) Config {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(meta, &fields); err == nil {
+		if _, ok := fields["mutationStrength"]; !ok {
+			cfg.MutationStrength = 0.12
+		}
+		if _, ok := fields["survivalThreshold"]; !ok {
+			cfg.SurvivalThreshold = -0.88
+		}
+		if _, ok := fields["birthThreshold"]; !ok {
+			cfg.BirthThreshold = 0.65
+		}
+		if _, ok := fields["energyDrain"]; !ok {
+			cfg.EnergyDrain = 0.0015
+		}
+		if _, ok := fields["energyRecovery"]; !ok {
+			cfg.EnergyRecovery = 0.00015
+		}
+	}
+	return normalizeConfig(cfg)
+}
+
+func (e *Engine) LoadCheckpoint(dir, name string) error {
+	e.checkpointMu.Lock()
+	defer e.checkpointMu.Unlock()
+	e.Pause()
+	safe, err := SafeCheckpointName(name)
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(dir, safe+".nlc")
+	f, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("open checkpoint: %w", err)
+	}
+	defer f.Close()
+	fixed := make([]byte, 10)
+	if _, err = io.ReadFull(f, fixed); err != nil {
+		return fmt.Errorf("read checkpoint header: %w", err)
+	}
+	if string(fixed[:4]) != "NLCK" {
+		return errors.New("not a Neural Life checkpoint")
+	}
+	version := binary.LittleEndian.Uint16(fixed[4:6])
+	if version != checkpointVersion {
+		return fmt.Errorf("unsupported checkpoint version %d", version)
+	}
+	metaLen := binary.LittleEndian.Uint32(fixed[6:10])
+	if metaLen == 0 || metaLen > 1<<20 {
+		return errors.New("invalid checkpoint metadata length")
+	}
+	meta := make([]byte, metaLen)
+	if _, err = io.ReadFull(f, meta); err != nil {
+		return fmt.Errorf("read checkpoint metadata: %w", err)
+	}
+	var h checkpointHeader
+	if err = json.Unmarshal(meta, &h); err != nil {
+		return fmt.Errorf("decode checkpoint metadata: %w", err)
+	}
+	if h.Version != checkpointVersion {
+		return fmt.Errorf("metadata version %d does not match", h.Version)
+	}
+	if h.InputSize != InputSize || h.HiddenSize != HiddenSize || h.OutputSize != OutputSize || h.WeightCount != WeightCount {
+		return fmt.Errorf("checkpoint neural architecture %dx%dx%d (%d weights) is incompatible with this binary", h.InputSize, h.HiddenSize, h.OutputSize, h.WeightCount)
+	}
+	cfg := normalizeCheckpointConfig(meta, h.Config)
+	// Backend selection, GPU endpoint and checkpoint path belong to the running
+	// deployment, not to a portable simulation snapshot. Keep the current
+	// process settings when loading a checkpoint created on another host.
+	e.mu.RLock()
+	runtimeConfig := e.cfg
+	e.mu.RUnlock()
+	cfg.BackendMode = runtimeConfig.BackendMode
+	cfg.GPUURL = runtimeConfig.GPUURL
+	cfg.CheckpointDir = runtimeConfig.CheckpointDir
+	if err = validateConfig(cfg, e.maxCells); err != nil {
+		return fmt.Errorf("checkpoint grid rejected: %w", err)
+	}
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		return fmt.Errorf("open compressed payload: %w", err)
+	}
+	br := bufio.NewReaderSize(gz, 1<<20)
+	n := cfg.Width * cfg.Height
+	states := make([]CellState, n)
+	record := make([]byte, stateRecordBytes)
+	alive := 0
+	for i := 0; i < n; i++ {
+		if _, err = io.ReadFull(br, record); err != nil {
+			_ = gz.Close()
+			return fmt.Errorf("read cell state %d: %w", i, err)
+		}
+		s := CellState{Alive: record[0] != 0, Energy: math.Float32frombits(binary.LittleEndian.Uint32(record[1:5])), Age: binary.LittleEndian.Uint32(record[5:9])}
+		p := 9
+		for j := 0; j < 16; j++ {
+			s.Memory[j] = math.Float32frombits(binary.LittleEndian.Uint32(record[p : p+4]))
+			p += 4
+		}
+		states[i] = s
+		if s.Alive {
+			alive++
+		}
+	}
+	weights := make([]float32, n*WeightCount)
+	const floatsPerChunk = (1 << 18)
+	for off := 0; off < len(weights); off += floatsPerChunk {
+		end := off + floatsPerChunk
+		if end > len(weights) {
+			end = len(weights)
+		}
+		b := make([]byte, (end-off)*4)
+		if _, err = io.ReadFull(br, b); err != nil {
+			_ = gz.Close()
+			return fmt.Errorf("read network weights at %d: %w", off, err)
+		}
+		for i := range weights[off:end] {
+			weights[off+i] = math.Float32frombits(binary.LittleEndian.Uint32(b[i*4:]))
+		}
+	}
+	if err = gz.Close(); err != nil {
+		return fmt.Errorf("finish checkpoint decompression: %w", err)
+	}
+
+	e.mu.Lock()
+	e.cfg = cfg
+	e.states = states
+	e.nextStates = make([]CellState, n)
+	e.weights = weights
+	e.birthScore = make([]float32, n)
+	e.birthDir = make([]uint8, n)
+	e.generation = h.Generation
+	e.alive = alive
+	e.running = false
+	e.lastStep = 0
+	e.lastGenerationAt = time.Time{}
+	e.actualTPS = 0
+	if cfg.BackendMode == "cpu" {
+		e.gpuReady = false
+		e.gpuReason = ""
+	} else if e.gpu != nil {
+		if gpuErr := e.initializeGPU(); gpuErr != nil {
+			e.gpuReady = false
+			e.gpuReason = gpuErr.Error()
+			e.gpuRetryAt = time.Now().Add(10 * time.Second)
+			if cfg.BackendMode == "gpu" {
+				e.mu.Unlock()
+				return fmt.Errorf("restore GPU model after checkpoint load: %w", gpuErr)
+			}
+		}
+	}
+	e.mu.Unlock()
+	return nil
+}
+
+func (e *Engine) ListCheckpoints(dir string) ([]map[string]any, error) {
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return []map[string]any{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	out := make([]map[string]any, 0)
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".nlc") {
+			continue
+		}
+		info, er := entry.Info()
+		if er != nil {
+			continue
+		}
+		out = append(out, map[string]any{"name": strings.TrimSuffix(entry.Name(), ".nlc"), "sizeBytes": info.Size(), "modified": info.ModTime().UTC()})
+	}
+	return out, nil
+}

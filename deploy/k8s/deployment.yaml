@@ -1,0 +1,139 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: neural-life
+  namespace: life
+  labels:
+    app.kubernetes.io/name: neural-life
+    app.kubernetes.io/part-of: neural-aquarium
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: neural-life
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: neural-life
+        app.kubernetes.io/part-of: neural-aquarium
+    spec:
+      nodeSelector:
+        lab.role: compute
+      terminationGracePeriodSeconds: 300
+      runtimeClassName: nvidia
+      securityContext:
+        fsGroup: 10001
+      containers:
+        - name: engine
+          image: neural-life:0.2.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          env:
+            - name: LIFE_ADDR
+              value: ":8080"
+            - name: LIFE_WIDTH
+              value: "512"
+            - name: LIFE_HEIGHT
+              value: "512"
+            - name: LIFE_WORKERS
+              value: "16"
+            - name: LIFE_INITIAL_DENSITY
+              value: "0.18"
+            - name: LIFE_TARGET_TPS
+              value: "20"
+            - name: LIFE_MUTATION_RATE
+              value: "0.001"
+            - name: LIFE_MUTATION_STRENGTH
+              value: "0.12"
+            - name: LIFE_SURVIVAL_THRESHOLD
+              value: "-0.88"
+            - name: LIFE_BIRTH_THRESHOLD
+              value: "0.65"
+            - name: LIFE_ENERGY_DRAIN
+              value: "0.0015"
+            - name: LIFE_ENERGY_RECOVERY
+              value: "0.00015"
+            - name: LIFE_SEED
+              value: "42"
+            - name: LIFE_MAX_CELLS
+              value: "1100000"
+            - name: LIFE_BACKEND
+              value: "auto"
+            - name: LIFE_GPU_URL
+              value: "http://127.0.0.1:8091"
+            - name: LIFE_CHECKPOINT_DIR
+              value: "/data/checkpoints"
+            - name: LIFE_AUTOLOAD_CHECKPOINT
+              value: "autosave"
+          resources:
+            requests:
+              cpu: "4"
+              memory: 8Gi
+            limits:
+              cpu: "32"
+              memory: 80Gi
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          volumeMounts:
+            - name: checkpoint-data
+              mountPath: /data
+        - name: gpu-worker
+          image: neural-life-gpu:0.2.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: gpu-http
+              containerPort: 8091
+              protocol: TCP
+          env:
+            - name: LIFE_GPU_ADDR
+              value: "0.0.0.0"
+            - name: LIFE_GPU_PORT
+              value: "8091"
+            - name: LIFE_GPU_PRECISION
+              value: "fp16"
+            - name: LIFE_GPU_BATCH_CELLS
+              value: "32768"
+            - name: LIFE_GPU_MAX_REQUEST_BYTES
+              value: "17179869184"
+          resources:
+            requests:
+              cpu: "2"
+              memory: 3Gi
+            limits:
+              cpu: "8"
+              memory: 16Gi
+              nvidia.com/gpu: "1"
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: gpu-http
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            failureThreshold: 12
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: gpu-http
+            initialDelaySeconds: 30
+            periodSeconds: 20
+          securityContext:
+            allowPrivilegeEscalation: false
+      volumes:
+        - name: checkpoint-data
+          persistentVolumeClaim:
+            claimName: neural-life-checkpoints
