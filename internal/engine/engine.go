@@ -6,8 +6,13 @@ import (
 	"math"
 	"runtime"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
+	"unsafe"
+
+	"neural-life/internal/rules"
 )
 
 const (
@@ -20,28 +25,55 @@ const (
 var ErrCellOutOfRange = errors.New("cell id out of range")
 
 type Config struct {
-	Width             int     `json:"width"`
-	Height            int     `json:"height"`
-	Workers           int     `json:"workers"`
-	InitialDensity    float64 `json:"initialDensity"`
-	TargetTPS         float64 `json:"targetTPS"`
-	MutationRate      float64 `json:"mutationRate"`
-	MutationStrength  float64 `json:"mutationStrength"`
-	SurvivalThreshold float64 `json:"survivalThreshold"`
-	BirthThreshold    float64 `json:"birthThreshold"`
-	EnergyDrain       float64 `json:"energyDrain"`
-	EnergyRecovery    float64 `json:"energyRecovery"`
-	BackendMode       string  `json:"backendMode"`
-	GPUURL            string  `json:"gpuUrl"`
-	Seed              int64   `json:"seed"`
-	CheckpointDir     string  `json:"checkpointDir"`
+	Width             int       `json:"width"`
+	Height            int       `json:"height"`
+	Workers           int       `json:"workers"`
+	InitialDensity    float64   `json:"initialDensity"`
+	TargetTPS         float64   `json:"targetTPS"`
+	MutationRate      float64   `json:"mutationRate"`
+	MutationStrength  float64   `json:"mutationStrength"`
+	SurvivalThreshold float64   `json:"survivalThreshold"`
+	BirthThreshold    float64   `json:"birthThreshold"`
+	EnergyDrain       float64   `json:"energyDrain"`
+	EnergyRecovery    float64   `json:"energyRecovery"`
+	BackendMode       string    `json:"backendMode"`
+	GPUURL            string    `json:"gpuUrl"`
+	Seed              int64     `json:"seed"`
+	CheckpointDir     string    `json:"checkpointDir"`
+	InitialMode       string    `json:"initialMode"`
+	Species           []Species `json:"species,omitempty"`
+	RuleEnabled       bool      `json:"ruleEnabled"`
+	ActiveRuleID      *int64    `json:"activeRuleId,omitempty"`
+	ActiveRuleCode    string    `json:"activeRuleCode,omitempty"`
+	ActiveRuleVersion int       `json:"activeRuleVersion,omitempty"`
+}
+
+type Species struct {
+	ID             uint8   `json:"id"`
+	Name           string  `json:"name"`
+	Description    string  `json:"description"`
+	Color          string  `json:"color"`
+	CanReproduce   bool    `json:"canReproduce"`
+	CanConsume     bool    `json:"canConsume"`
+	FoodMask       uint8   `json:"foodMask"` // bit 0 normal, bit 1 neutral, bit 2 predator
+	EnergyGain     float32 `json:"energyGain"`
+	InitialPercent float64 `json:"initialPercent"`
+}
+
+func DefaultSpecies() []Species {
+	return []Species{
+		{ID: 0, Name: "Обычные", Description: "Размножающиеся клетки", Color: "#65d6a6", CanReproduce: true, CanConsume: false, EnergyGain: 0.15, InitialPercent: 80},
+		{ID: 1, Name: "Нейтральные", Description: "Не размножаются и не охотятся", Color: "#7aa7ff", CanReproduce: false, CanConsume: false, EnergyGain: 0, InitialPercent: 15},
+		{ID: 2, Name: "Хищники", Description: "Поглощают выбранные виды", Color: "#ff657a", CanReproduce: true, CanConsume: true, FoodMask: 1, EnergyGain: 0.35, InitialPercent: 5},
+	}
 }
 
 type CellState struct {
-	Alive  bool
-	Energy float32
-	Age    uint32
-	Memory [16]float32
+	Species uint8
+	Alive   bool
+	Energy  float32
+	Age     uint32
+	Memory  [16]float32
 }
 
 type WeightChange struct {
@@ -76,52 +108,75 @@ type Status struct {
 	GPUDevice         string  `json:"gpuDevice,omitempty"`
 	GPUPrecision      string  `json:"gpuPrecision,omitempty"`
 	GPUReason         string  `json:"gpuReason,omitempty"`
+	GPUVRAMTotalBytes uint64  `json:"gpuVramTotalBytes,omitempty"`
+	GPUVRAMFreeBytes  uint64  `json:"gpuVramFreeBytes,omitempty"`
 	ActualTPS         float64 `json:"actualTps"`
 }
 
 type CellInfo struct {
-	ID            int       `json:"id"`
-	X             int       `json:"x"`
-	Y             int       `json:"y"`
-	Alive         bool      `json:"alive"`
-	Energy        float32   `json:"energy"`
-	Age           uint32    `json:"age"`
-	Memory        []float32 `json:"memory"`
-	WeightCount   int       `json:"weightCount"`
-	MeanAbsWeight float64   `json:"meanAbsWeight"`
-	MinWeight     float32   `json:"minWeight"`
-	MaxWeight     float32   `json:"maxWeight"`
-	FirstWeights  []float32 `json:"firstWeights"`
+	ID                     int       `json:"id"`
+	Species                uint8     `json:"species"`
+	SpeciesName            string    `json:"speciesName"`
+	X                      int       `json:"x"`
+	Y                      int       `json:"y"`
+	Alive                  bool      `json:"alive"`
+	Energy                 float32   `json:"energy"`
+	Age                    uint32    `json:"age"`
+	Memory                 []float32 `json:"memory"`
+	WeightCount            int       `json:"weightCount"`
+	MeanAbsWeight          float64   `json:"meanAbsWeight"`
+	MinWeight              float32   `json:"minWeight"`
+	MaxWeight              float32   `json:"maxWeight"`
+	FirstWeights           []float32 `json:"firstWeights"`
+	WeightLogicalBytes     int       `json:"weightLogicalBytes"`
+	MemoryLogicalBytes     int       `json:"memoryLogicalBytes"`
+	StateLogicalBytes      int       `json:"stateLogicalBytes"`
+	WeightLen              int       `json:"weightLen"`
+	WeightCap              int       `json:"weightCap"`
+	MemoryLen              int       `json:"memoryLen"`
+	MemoryCap              int       `json:"memoryCap"`
+	StateArrayLen          int       `json:"stateArrayLen"`
+	StateArrayCap          int       `json:"stateArrayCap"`
+	CPUArrayShareBytes     int       `json:"cpuArrayShareBytes"`
+	GPUCopyBytes           int       `json:"gpuCopyBytes"`
+	CellStructBytes        int       `json:"cellStructBytes"`
+	CPUBackingArrayBytes   uint64    `json:"cpuBackingArrayBytes"`
+	StateBackingArrayBytes uint64    `json:"stateBackingArrayBytes"`
 }
 
 type Engine struct {
-	mu               sync.RWMutex
-	checkpointMu     sync.Mutex
-	cfg              Config
-	maxCells         int
-	states           []CellState
-	nextStates       []CellState
-	weights          []float32
-	birthScore       []float32
-	birthDir         []uint8
-	generation       uint64
-	alive            int
-	running          bool
-	lastStep         time.Duration
-	lastGenerationAt time.Time
-	actualTPS        float64
-	gpu              *GPUClient
-	gpuReady         bool
-	gpuDevice        string
-	gpuPrecision     string
-	gpuReason        string
-	gpuRetryAt       time.Time
-	closed           chan struct{}
-	wake             chan struct{}
+	mu                sync.RWMutex
+	checkpointMu      sync.Mutex
+	cfg               Config
+	maxCells          int
+	states            []CellState
+	nextStates        []CellState
+	weights           []float32
+	birthScore        []float32
+	birthDir          []uint8
+	generation        uint64
+	alive             int
+	predatorAlive     int
+	speciesCounts     [8]int
+	running           bool
+	lastStep          time.Duration
+	lastGenerationAt  time.Time
+	actualTPS         float64
+	gpu               *GPUClient
+	gpuReady          bool
+	gpuDevice         string
+	gpuPrecision      string
+	gpuReason         string
+	gpuRetryAt        time.Time
+	gpuVRAMTotalBytes uint64
+	gpuVRAMFreeBytes  uint64
+	ruleProgram       rules.Program
+	closed            chan struct{}
+	wake              chan struct{}
 }
 
 func WeightCountPerCell() int { return WeightCount }
-func CellModelBytes() int     { return WeightCount*4 + 1 + 4 + 4 + 16*4 }
+func CellModelBytes() int     { return WeightCount*4 + 1 + 1 + 4 + 4 + 16*4 }
 
 func New(cfg Config, maxCells int) (*Engine, error) {
 	if maxCells <= 0 {
@@ -132,13 +187,13 @@ func New(cfg Config, maxCells int) (*Engine, error) {
 		return nil, err
 	}
 	e := &Engine{cfg: cfg, maxCells: maxCells, closed: make(chan struct{}), wake: make(chan struct{}, 1)}
-	if cfg.GPUURL != "" && cfg.BackendMode != "cpu" {
+	if cfg.GPUURL != "" {
 		e.gpu = NewGPUClient(cfg.GPUURL)
 	}
 	if err := e.allocateAndSeed(cfg); err != nil {
 		return nil, err
 	}
-	if e.gpu != nil {
+	if e.gpu != nil && cfg.BackendMode != "cpu" {
 		if err := e.initializeGPU(); err != nil {
 			e.gpuReason = err.Error()
 			e.gpuRetryAt = time.Now().Add(10 * time.Second)
@@ -159,6 +214,12 @@ func normalizeConfig(c Config) Config {
 	}
 	if c.TargetTPS <= 0 {
 		c.TargetTPS = 5
+	}
+	if c.InitialMode == "" {
+		c.InitialMode = "uniform"
+	}
+	if len(c.Species) == 0 {
+		c.Species = DefaultSpecies()
 	}
 	if c.CheckpointDir == "" {
 		c.CheckpointDir = "./checkpoints"
@@ -206,6 +267,36 @@ func validateConfig(c Config, maxCells int) error {
 	if math.IsNaN(c.EnergyRecovery) || c.EnergyRecovery < 0 || c.EnergyRecovery > 0.1 {
 		return fmt.Errorf("energyRecovery must be between 0 and 0.1")
 	}
+	if c.InitialMode != "uniform" && c.InitialMode != "random" {
+		return fmt.Errorf("initialMode must be uniform or random")
+	}
+	seenSpecies := map[uint8]bool{}
+	totalPct := 0.0
+	for _, sp := range c.Species {
+		if strings.TrimSpace(sp.Name) == "" {
+			return fmt.Errorf("species name is required")
+		}
+		if len(sp.Color) != 7 || sp.Color[0] != '#' {
+			return fmt.Errorf("species color must be #RRGGBB")
+		}
+		if _, err := strconv.ParseUint(sp.Color[1:], 16, 32); err != nil {
+			return fmt.Errorf("species color must be #RRGGBB")
+		}
+		if sp.ID > 7 || seenSpecies[sp.ID] {
+			return fmt.Errorf("species IDs must be unique and in range 0..7")
+		}
+		seenSpecies[sp.ID] = true
+		if sp.InitialPercent < 0 || sp.InitialPercent > 100 {
+			return fmt.Errorf("species initialPercent must be 0..100")
+		}
+		totalPct += sp.InitialPercent
+		if sp.EnergyGain < 0 || sp.EnergyGain > 1 {
+			return fmt.Errorf("species energyGain must be 0..1")
+		}
+	}
+	if len(c.Species) == 0 || totalPct > 100.0001 {
+		return fmt.Errorf("species distribution must be non-empty and total <= 100%%")
+	}
 	if c.BackendMode != "auto" && c.BackendMode != "cpu" && c.BackendMode != "gpu" {
 		return fmt.Errorf("backendMode must be auto, cpu, or gpu")
 	}
@@ -220,15 +311,41 @@ func (e *Engine) allocateAndSeed(cfg Config) error {
 	states := make([]CellState, n)
 	weights := make([]float32, n*WeightCount)
 	var alive int
+	e.predatorAlive = 0
+	e.speciesCounts = [8]int{}
 	for i := 0; i < n; i++ {
 		r := newRNG(uint64(cfg.Seed) ^ (uint64(i+1) * 0x9e3779b97f4a7c15))
 		base := i * WeightCount
 		initNetwork(weights[base:base+WeightCount], &r)
+		if cfg.InitialMode == "random" {
+			for k := 0; k < WeightCount; k++ {
+				v := weights[base+k]*(0.7+r.float32()*0.6) + (r.float32()*2-1)*0.025
+				weights[base+k] = float32(math.Max(-2, math.Min(2, float64(v))))
+			}
+		}
 		states[i].Energy = 0.08 + r.float32()*0.12
+		if cfg.InitialMode == "random" {
+			for j := 0; j < 16; j++ {
+				states[i].Memory[j] = (r.float32()*2 - 1) * 0.25
+			}
+		}
 		if r.float32() < float32(cfg.InitialDensity) {
+			states[i].Species = 0
+			if cfg.InitialMode == "random" {
+				states[i].Species = chooseSpecies(cfg.Species, &r)
+			}
 			states[i].Alive = true
 			states[i].Energy = 0.55 + r.float32()*0.45
+			if cfg.InitialMode == "random" {
+				states[i].Energy = 0.2 + r.float32()*0.8
+			}
 			alive++
+			if int(states[i].Species) < len(e.speciesCounts) {
+				e.speciesCounts[states[i].Species]++
+			}
+			if speciesByID(cfg, states[i].Species).CanConsume {
+				e.predatorAlive++
+			}
 		}
 	}
 	e.cfg = cfg
@@ -239,10 +356,38 @@ func (e *Engine) allocateAndSeed(cfg Config) error {
 	e.birthDir = make([]uint8, n)
 	e.generation = 0
 	e.alive = alive
+	// predatorAlive was counted while seeding the initial state.
 	e.lastStep = 0
 	e.lastGenerationAt = time.Time{}
 	e.actualTPS = 0
 	return nil
+}
+
+func chooseSpecies(species []Species, r *rng) uint8 {
+	v := float64(r.float32()) * 100
+	acc := 0.0
+	for _, sp := range species {
+		acc += sp.InitialPercent
+		if v < acc {
+			return sp.ID
+		}
+	}
+	if len(species) > 0 {
+		return species[0].ID
+	}
+	return 0
+}
+
+var fallbackSpecies = Species{ID: 0, Name: "Обычные", Description: "Размножающиеся клетки", Color: "#65d6a6", CanReproduce: true, InitialPercent: 100}
+var cardinalDirs = [4]int{1, 3, 5, 7}
+
+func speciesByID(c Config, id uint8) Species {
+	for _, s := range c.Species {
+		if s.ID == id {
+			return s
+		}
+	}
+	return fallbackSpecies
 }
 
 func (e *Engine) runLoop() {
@@ -367,6 +512,12 @@ func (e *Engine) stepLocked() error {
 	if len(e.states) == 0 {
 		return errors.New("engine has no cells")
 	}
+	if e.cfg.BackendMode == "gpu" && !e.gpuReady {
+		if e.gpuReason != "" {
+			return fmt.Errorf("strict GPU backend unavailable: %s", e.gpuReason)
+		}
+		return errors.New("strict GPU backend unavailable; CPU fallback is disabled")
+	}
 	if e.gpuReady {
 		if err := e.stepGPU(); err == nil {
 			return nil
@@ -468,7 +619,7 @@ func (e *Engine) resolveBirths(syncGPU bool) []CellWeightPatch {
 	// Deterministic arbitration: lowest parent ID wins a contested empty cell.
 	patches := make([]CellWeightPatch, 0, 128)
 	for id := 0; id < len(e.states); id++ {
-		if !e.states[id].Alive || !e.nextStates[id].Alive || e.birthScore[id] < float32(e.cfg.BirthThreshold) || e.nextStates[id].Energy < 0.28 {
+		if !e.states[id].Alive || !e.nextStates[id].Alive || !speciesByID(e.cfg, e.states[id].Species).CanReproduce || e.birthScore[id] < float32(e.cfg.BirthThreshold) || e.nextStates[id].Energy < 0.28 {
 			continue
 		}
 		for k := 0; k < 8; k++ {
@@ -481,7 +632,7 @@ func (e *Engine) resolveBirths(syncGPU bool) []CellWeightPatch {
 			var changes []WeightChange
 			changes = e.mutateChild(target, id, syncGPU)
 			parent := e.nextStates[id]
-			e.nextStates[target] = CellState{Alive: true, Energy: 0.42, Age: 0, Memory: parent.Memory}
+			e.nextStates[target] = CellState{Alive: true, Species: e.states[id].Species, Energy: 0.42, Age: 0, Memory: parent.Memory}
 			e.nextStates[id].Energy = clamp01(parent.Energy - 0.08)
 			if syncGPU {
 				patches = append(patches, CellWeightPatch{Target: target, Parent: id, Changes: changes})
@@ -493,13 +644,108 @@ func (e *Engine) resolveBirths(syncGPU bool) []CellWeightPatch {
 }
 
 func (e *Engine) finishGeneration() {
+	e.applySpeciesInteractions()
+	if e.cfg.RuleEnabled {
+		e.applyUserRule()
+	}
 	e.states, e.nextStates = e.nextStates, e.states
 	e.generation++
 	e.alive = 0
+	e.predatorAlive = 0
+	e.speciesCounts = [8]int{}
 	for i := range e.states {
 		if e.states[i].Alive {
 			e.alive++
+			if int(e.states[i].Species) < len(e.speciesCounts) {
+				e.speciesCounts[e.states[i].Species]++
+			}
+			if speciesByID(e.cfg, e.states[i].Species).CanConsume {
+				e.predatorAlive++
+			}
 		}
+	}
+}
+
+func (e *Engine) applySpeciesInteractions() {
+	// Zero predators means this optional stage has no work to do.
+	if len(e.cfg.Species) <= 1 || e.predatorAlive == 0 {
+		return
+	}
+	for id := range e.states {
+		predator := e.states[id]
+		if !predator.Alive || !e.nextStates[id].Alive {
+			continue
+		}
+		sp := speciesByID(e.cfg, predator.Species)
+		if !sp.CanConsume {
+			continue
+		}
+		for d := 0; d < 8; d++ {
+			j, ok := e.neighborID(id, d)
+			if !ok || !e.nextStates[j].Alive {
+				continue
+			}
+			victim := speciesByID(e.cfg, e.nextStates[j].Species)
+			bit := uint8(1) << victim.ID
+			if sp.FoodMask&bit == 0 {
+				continue
+			}
+			e.nextStates[j].Alive = false
+			e.nextStates[j].Energy = 0.03
+			e.nextStates[id].Energy = clamp01(e.nextStates[id].Energy + sp.EnergyGain)
+			break
+		}
+	}
+}
+func selfSpecies(id int, states []CellState) uint8 { return states[id].Species }
+
+func (e *Engine) SetInteractionRule(code string, enabled bool) error {
+	var program rules.Program
+	var err error
+	if enabled {
+		program, err = rules.Compile(code)
+		if err != nil {
+			return err
+		}
+	}
+	e.mu.Lock()
+	e.ruleProgram = program
+	e.cfg.RuleEnabled = enabled
+	if enabled {
+		e.cfg.ActiveRuleCode = code
+	} else {
+		e.cfg.ActiveRuleCode = ""
+		e.cfg.ActiveRuleID = nil
+		e.cfg.ActiveRuleVersion = 0
+	}
+	e.mu.Unlock()
+	e.signalWake()
+	return nil
+}
+func (e *Engine) applyUserRule() {
+	if len(e.ruleProgram.Ops) == 0 {
+		return
+	}
+	for id := range e.nextStates {
+		if !e.nextStates[id].Alive {
+			continue
+		}
+		delta := float32(0)
+		for _, dir := range cardinalDirs {
+			j, ok := e.neighborID(id, dir)
+			if !ok {
+				continue
+			}
+			n := e.nextStates[j]
+			for _, op := range e.ruleProgram.Ops {
+				if op.CheckAlive && n.Alive {
+					delta += op.Delta
+				} else if op.Species >= 0 && n.Alive && int(n.Species) == op.Species {
+					delta += op.Delta
+				}
+			}
+		}
+		e.nextStates[id].Energy = clamp01(e.nextStates[id].Energy + delta)
 	}
 }
 
@@ -651,12 +897,24 @@ func (e *Engine) neighborID(id, dir int) (int, bool) {
 	return ny*e.cfg.Width + nx, true
 }
 
+func (e *Engine) SpeciesCounts() map[uint8]int {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	counts := make(map[uint8]int, len(e.cfg.Species))
+	for _, sp := range e.cfg.Species {
+		counts[sp.ID] = e.speciesCounts[sp.ID]
+	}
+	return counts
+}
+
 func (e *Engine) Status() Status {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	backend := "CPU"
 	if e.gpuReady {
 		backend = "CUDA"
+	} else if e.cfg.BackendMode == "gpu" {
+		backend = "GPU-ERROR"
 	}
 	lastMS := float64(e.lastStep.Microseconds()) / 1000
 	actual := e.actualTPS
@@ -666,7 +924,7 @@ func (e *Engine) Status() Status {
 		TotalModelBytes: uint64(len(e.weights)) * 4, MutationRate: e.cfg.MutationRate,
 		MutationStrength: e.cfg.MutationStrength, SurvivalThreshold: e.cfg.SurvivalThreshold,
 		BirthThreshold: e.cfg.BirthThreshold, EnergyDrain: e.cfg.EnergyDrain, EnergyRecovery: e.cfg.EnergyRecovery,
-		Backend: backend, GPUDevice: e.gpuDevice, GPUPrecision: e.gpuPrecision, GPUReason: e.gpuReason}
+		Backend: backend, GPUDevice: e.gpuDevice, GPUPrecision: e.gpuPrecision, GPUReason: e.gpuReason, GPUVRAMTotalBytes: e.gpuVRAMTotalBytes, GPUVRAMFreeBytes: e.gpuVRAMFreeBytes}
 }
 
 func (e *Engine) Config() Config { e.mu.RLock(); defer e.mu.RUnlock(); return e.cfg }
@@ -689,6 +947,12 @@ func (e *Engine) initializeGPU() error {
 	}
 	if v, ok := health["precision"].(string); ok {
 		e.gpuPrecision = v
+	}
+	if v, ok := health["vramTotalBytes"].(float64); ok {
+		e.gpuVRAMTotalBytes = uint64(v)
+	}
+	if v, ok := health["vramFreeBytes"].(float64); ok {
+		e.gpuVRAMFreeBytes = uint64(v)
 	}
 	return nil
 }
@@ -723,8 +987,44 @@ func (e *Engine) UpdateLiveConfig(c Config) error {
 	next.BirthThreshold = c.BirthThreshold
 	next.EnergyDrain = c.EnergyDrain
 	next.EnergyRecovery = c.EnergyRecovery
+	next.RuleEnabled = c.RuleEnabled
+	next.ActiveRuleID = c.ActiveRuleID
+	next.ActiveRuleCode = c.ActiveRuleCode
+	next.ActiveRuleVersion = c.ActiveRuleVersion
+	next.InitialMode = c.InitialMode
+	speciesChanged := len(c.Species) > 0
+	if speciesChanged {
+		next.Species = append([]Species(nil), c.Species...)
+	}
 	if err := validateConfig(next, e.maxCells); err != nil {
 		return err
+	}
+	if speciesChanged {
+		e.predatorAlive = 0
+		for _, st := range e.states {
+			if st.Alive && speciesByID(next, st.Species).CanConsume {
+				e.predatorAlive++
+			}
+		}
+	}
+	oldBackend := e.cfg.BackendMode
+	if next.BackendMode != oldBackend {
+		if next.BackendMode == "cpu" {
+			e.gpuReady = false
+			e.gpuReason = ""
+		} else if !e.gpuReady {
+			if e.gpu == nil && next.GPUURL != "" {
+				e.gpu = NewGPUClient(next.GPUURL)
+			}
+			if err := e.initializeGPU(); err != nil {
+				e.gpuReady = false
+				e.gpuReason = err.Error()
+				e.gpuRetryAt = time.Now().Add(10 * time.Second)
+				if next.BackendMode == "gpu" {
+					return err
+				}
+			}
+		}
 	}
 	e.cfg = next
 	e.signalWake()
@@ -739,15 +1039,25 @@ func (e *Engine) Reset(cfg Config) error {
 		e.mu.Unlock()
 		return err
 	}
+	program := rules.Program{}
+	if cfg.RuleEnabled && cfg.ActiveRuleCode != "" {
+		compiled, compileErr := rules.Compile(cfg.ActiveRuleCode)
+		if compileErr != nil {
+			e.mu.Unlock()
+			return compileErr
+		}
+		program = compiled
+	}
 	err := e.allocateAndSeed(cfg)
 	if err != nil {
 		e.mu.Unlock()
 		return err
 	}
+	e.ruleProgram = program
 	if cfg.BackendMode == "cpu" {
 		e.gpuReady = false
 		e.gpuReason = ""
-	} else if e.gpu != nil {
+	} else if e.gpu != nil && cfg.BackendMode != "cpu" {
 		if err := e.initializeGPU(); err != nil {
 			e.gpuReady = false
 			e.gpuReason = err.Error()
@@ -785,7 +1095,7 @@ func (e *Engine) Cell(id int) (CellInfo, error) {
 	if len(w) < first {
 		first = len(w)
 	}
-	return CellInfo{ID: id, X: id % e.cfg.Width, Y: id / e.cfg.Width, Alive: s.Alive, Energy: s.Energy, Age: s.Age,
+	return CellInfo{ID: id, Species: s.Species, SpeciesName: speciesByID(e.cfg, s.Species).Name, WeightLogicalBytes: len(w) * 4, MemoryLogicalBytes: 16 * 4, StateLogicalBytes: 1 + 1 + 4 + 4 + 16*4, WeightLen: len(w), WeightCap: cap(w), MemoryLen: len(s.Memory), MemoryCap: len(s.Memory), StateArrayLen: len(e.states), StateArrayCap: cap(e.states), CPUArrayShareBytes: len(w) * 4, GPUCopyBytes: len(w) * 2, CellStructBytes: int(unsafe.Sizeof(CellState{})), CPUBackingArrayBytes: uint64(cap(e.weights)) * 4, StateBackingArrayBytes: uint64(cap(e.states)) * uint64(unsafe.Sizeof(CellState{})), X: id % e.cfg.Width, Y: id / e.cfg.Width, Alive: s.Alive, Energy: s.Energy, Age: s.Age,
 		Memory: append([]float32(nil), s.Memory[:]...), WeightCount: len(w), MeanAbsWeight: absSum / float64(len(w)),
 		MinWeight: minW, MaxWeight: maxW, FirstWeights: append([]float32(nil), w[:first]...)}, nil
 }
@@ -794,17 +1104,20 @@ func (e *Engine) Cell(id int) (CellInfo, error) {
 func (e *Engine) Frame() []byte {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	buf := make([]byte, 20+len(e.states)*2)
-	copy(buf[:4], []byte("NLF1"))
+	buf := make([]byte, 20+len(e.states)*3)
+	copy(buf[:4], []byte("NLF2"))
 	putU64(buf[4:12], e.generation)
 	putU32(buf[12:16], uint32(e.cfg.Width))
 	putU32(buf[16:20], uint32(e.cfg.Height))
 	for i, s := range e.states {
+		off := 20 + i*3
+
 		if s.Alive {
-			buf[20+i*2] = 1
+			buf[off] = 1
 		}
-		energy := clamp01(s.Energy)
-		buf[21+i*2] = byte(energy * 255)
+
+		buf[off+1] = byte(clamp01(s.Energy) * 255)
+		buf[off+2] = s.Species
 	}
 	return buf
 }

@@ -15,6 +15,7 @@ import (
 
 	"neural-life/internal/engine"
 	"neural-life/internal/httpapi"
+	"neural-life/internal/persistence"
 )
 
 func main() {
@@ -24,6 +25,7 @@ func main() {
 		Height:            envInt("LIFE_HEIGHT", 128),
 		Workers:           workers,
 		InitialDensity:    envFloat("LIFE_INITIAL_DENSITY", 0.18),
+		InitialMode:       envString("LIFE_INITIAL_MODE", "uniform"),
 		TargetTPS:         envFloat("LIFE_TARGET_TPS", 5),
 		MutationRate:      envFloat("LIFE_MUTATION_RATE", 0.001),
 		MutationStrength:  envFloat("LIFE_MUTATION_STRENGTH", 0.12),
@@ -61,7 +63,30 @@ func main() {
 		}
 	}
 
-	api := httpapi.New(eng, cfg.CheckpointDir)
+	dbPath := envString("LIFE_DB_PATH", "./data/neural-aquarium.sqlite")
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o750); err != nil {
+		log.Fatalf("create data directory: %v", err)
+	}
+	store, err := persistence.Open(dbPath)
+	if err != nil {
+		log.Fatalf("open SQLite store: %v", err)
+	}
+	defer store.Close()
+	if current := eng.Config(); current.RuleEnabled && current.ActiveRuleCode != "" {
+		_ = eng.SetInteractionRule(current.ActiveRuleCode, true)
+	} else if current.RuleEnabled && current.ActiveRuleID != nil {
+		if saved, er := store.ListRules(); er == nil {
+			for _, rr := range saved {
+				if rr.ID == *current.ActiveRuleID {
+					if er = eng.SetInteractionRule(rr.Code, true); er != nil {
+						log.Printf("WARNING: active rule restore failed: %v", er)
+					}
+					break
+				}
+			}
+		}
+	}
+	api := httpapi.New(eng, cfg.CheckpointDir, store)
 	addr := envString("LIFE_ADDR", ":8080")
 	srv := &http.Server{
 		Addr:              addr,

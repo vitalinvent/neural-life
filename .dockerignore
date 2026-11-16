@@ -9,3 +9,8 @@ checkpoints
 .env
 **/__pycache__
 /neural-life
+data
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.venv

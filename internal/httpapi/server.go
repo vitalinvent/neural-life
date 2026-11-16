@@ -10,17 +10,23 @@ import (
 	"time"
 
 	"neural-life/internal/engine"
+	"neural-life/internal/persistence"
+	"neural-life/internal/rules"
 	"neural-life/internal/webui"
 )
 
 type Server struct {
 	engine        *engine.Engine
 	checkpointDir string
+	store         *persistence.Store
 	mux           *http.ServeMux
 }
 
-func New(e *engine.Engine, checkpointDir string) *Server {
+func New(e *engine.Engine, checkpointDir string, stores ...*persistence.Store) *Server {
 	s := &Server{engine: e, checkpointDir: checkpointDir, mux: http.NewServeMux()}
+	if len(stores) > 0 {
+		s.store = stores[0]
+	}
 	s.routes()
 	return s
 }
@@ -31,6 +37,12 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/metrics", s.handleMetrics)
 	s.mux.HandleFunc("/api/status", s.handleStatus)
 	s.mux.HandleFunc("/api/config", s.handleConfig)
+	s.mux.HandleFunc("/api/saved-configs", s.handleSavedConfigs)
+	s.mux.HandleFunc("/api/saved-configs/", s.handleSavedConfigItem)
+	s.mux.HandleFunc("/api/rules", s.handleRules)
+	s.mux.HandleFunc("/api/rules/", s.handleRuleItem)
+	s.mux.HandleFunc("/api/rules/activate", s.handleActivateRule)
+	s.mux.HandleFunc("/api/species", s.handleSpecies)
 	s.mux.HandleFunc("/api/frame", s.handleFrame)
 	s.mux.HandleFunc("/api/cells/", s.handleCell)
 	s.mux.HandleFunc("/api/control/start", s.handleStart)
@@ -58,14 +70,17 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, s.engine.Config())
 	case http.MethodPost:
 		var req struct {
-			TargetTPS         *float64 `json:"targetTps"`
-			Workers           *int     `json:"workers"`
-			MutationRate      *float64 `json:"mutationRate"`
-			MutationStrength  *float64 `json:"mutationStrength"`
-			SurvivalThreshold *float64 `json:"survivalThreshold"`
-			BirthThreshold    *float64 `json:"birthThreshold"`
-			EnergyDrain       *float64 `json:"energyDrain"`
-			EnergyRecovery    *float64 `json:"energyRecovery"`
+			TargetTPS         *float64          `json:"targetTps"`
+			Workers           *int              `json:"workers"`
+			MutationRate      *float64          `json:"mutationRate"`
+			MutationStrength  *float64          `json:"mutationStrength"`
+			SurvivalThreshold *float64          `json:"survivalThreshold"`
+			BirthThreshold    *float64          `json:"birthThreshold"`
+			EnergyDrain       *float64          `json:"energyDrain"`
+			EnergyRecovery    *float64          `json:"energyRecovery"`
+			InitialMode       *string           `json:"initialMode"`
+			Species           *[]engine.Species `json:"species"`
+			BackendMode       *string           `json:"backendMode"`
 		}
 		if err := decodeJSON(r, &req); err != nil {
 			writeError(w, 400, err)
@@ -96,6 +111,15 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		if req.EnergyRecovery != nil {
 			c.EnergyRecovery = *req.EnergyRecovery
 		}
+		if req.InitialMode != nil {
+			c.InitialMode = *req.InitialMode
+		}
+		if req.Species != nil {
+			c.Species = *req.Species
+		}
+		if req.BackendMode != nil {
+			c.BackendMode = *req.BackendMode
+		}
 		if err := s.engine.UpdateLiveConfig(c); err != nil {
 			writeError(w, 400, err)
 			return
@@ -112,7 +136,7 @@ func (s *Server) handleFrame(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("X-Frame-Format", "NLF1")
+	w.Header().Set("X-Frame-Format", "NLF2")
 	_, _ = w.Write(s.engine.Frame())
 }
 func (s *Server) handleCell(w http.ResponseWriter, r *http.Request) {
@@ -184,6 +208,7 @@ func (s *Server) handleReset(w http.ResponseWriter, r *http.Request) {
 		Height         *int     `json:"height"`
 		InitialDensity *float64 `json:"initialDensity"`
 		Seed           *int64   `json:"seed"`
+		InitialMode    *string  `json:"initialMode"`
 	}
 	if r.Body != nil && r.ContentLength != 0 {
 		if err := decodeJSON(r, &req); err != nil {
@@ -202,6 +227,9 @@ func (s *Server) handleReset(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Seed != nil {
 		cfg.Seed = *req.Seed
+	}
+	if req.InitialMode != nil {
+		cfg.InitialMode = *req.InitialMode
 	}
 	if err := s.engine.Reset(cfg); err != nil {
 		writeError(w, 400, err)
@@ -256,6 +284,7 @@ func (s *Server) handleLoadCheckpoint(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, err)
 		return
 	}
+	s.restoreActiveRule()
 	writeJSON(w, 200, map[string]any{"ok": true, "status": s.engine.Status()})
 }
 
@@ -303,3 +332,254 @@ func boolInt(v bool) int {
 
 // Keep an explicit reference to time in this package for the JSON checkpoint timestamp contract.
 var _ = time.RFC3339
+
+func (s *Server) handleSavedConfigs(w http.ResponseWriter, r *http.Request) {
+	if s.store == nil {
+		writeError(w, 503, errors.New("SQLite store unavailable"))
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		xs, e := s.store.ListConfigs()
+		if e != nil {
+			writeError(w, 500, e)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"items": xs})
+	case http.MethodPost:
+		var req struct {
+			ID           int64           `json:"id"`
+			Name         string          `json:"name"`
+			Description  string          `json:"description"`
+			ActiveRuleID *int64          `json:"activeRuleId"`
+			Config       json.RawMessage `json:"config"`
+		}
+		if e := decodeJSON(r, &req); e != nil {
+			writeError(w, 400, e)
+			return
+		}
+		if strings.TrimSpace(req.Name) == "" || len(req.Name) > 80 {
+			writeError(w, 400, errors.New("name is required (max 80 chars)"))
+			return
+		}
+		if !json.Valid(req.Config) {
+			writeError(w, 400, errors.New("config must be valid JSON"))
+			return
+		}
+		x, e := s.store.SaveConfig(persistence.ConfigRecord{ID: req.ID, Name: req.Name, Description: req.Description, Config: req.Config, ActiveRuleID: req.ActiveRuleID})
+		if e != nil {
+			writeError(w, 400, e)
+			return
+		}
+		writeJSON(w, 201, x)
+	default:
+		methodNotAllowed(w)
+	}
+}
+func (s *Server) handleSavedConfigItem(w http.ResponseWriter, r *http.Request) {
+	if s.store == nil {
+		writeError(w, 503, errors.New("SQLite store unavailable"))
+		return
+	}
+	tail := strings.TrimPrefix(r.URL.Path, "/api/saved-configs/")
+	parts := strings.Split(tail, "/")
+	id, e := strconv.ParseInt(parts[0], 10, 64)
+	if e != nil {
+		writeError(w, 400, e)
+		return
+	}
+	if len(parts) == 2 && parts[1] == "load" && r.Method == http.MethodPost {
+		items, er := s.store.ListConfigs()
+		if er != nil {
+			writeError(w, 500, er)
+			return
+		}
+		for _, x := range items {
+			if x.ID == id {
+				var c engine.Config
+				if er = json.Unmarshal(x.Config, &c); er != nil {
+					writeError(w, 400, er)
+					return
+				}
+				if er = s.engine.Reset(c); er != nil {
+					writeError(w, 400, er)
+					return
+				}
+				if x.ActiveRuleID == nil || !c.RuleEnabled {
+					_ = s.engine.SetInteractionRule("", false)
+				}
+				if x.ActiveRuleID != nil && c.RuleEnabled {
+					rulesList, _ := s.store.ListRules()
+					for _, rr := range rulesList {
+						if rr.ID == *x.ActiveRuleID {
+							if er = s.engine.SetInteractionRule(rr.Code, true); er != nil {
+								writeError(w, 400, er)
+								return
+							}
+							cc := s.engine.Config()
+							cc.ActiveRuleID = x.ActiveRuleID
+							cc.ActiveRuleVersion = rr.Version
+							_ = s.engine.UpdateLiveConfig(cc)
+						}
+					}
+				}
+				writeJSON(w, 200, map[string]any{"ok": true, "status": s.engine.Status()})
+				return
+			}
+		}
+		writeError(w, 404, errors.New("configuration not found"))
+		return
+	}
+	if r.Method == http.MethodDelete {
+		if e = s.store.DeleteConfig(id); e != nil {
+			writeError(w, 500, e)
+			return
+		}
+		writeJSON(w, 200, map[string]bool{"ok": true})
+		return
+	}
+	methodNotAllowed(w)
+}
+func (s *Server) handleRules(w http.ResponseWriter, r *http.Request) {
+	if s.store == nil {
+		writeError(w, 503, errors.New("SQLite store unavailable"))
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		xs, e := s.store.ListRules()
+		if e != nil {
+			writeError(w, 500, e)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"items": xs})
+	case http.MethodPost:
+		var x persistence.RuleRecord
+		if e := decodeJSON(r, &x); e != nil {
+			writeError(w, 400, e)
+			return
+		}
+		if _, e := rules.Compile(x.Code); e != nil {
+			writeError(w, 400, e)
+			return
+		}
+		if strings.TrimSpace(x.Name) == "" {
+			writeError(w, 400, errors.New("rule name is required"))
+			return
+		}
+		if x.Version == 0 {
+			x.Version = 1
+		}
+		saved, e := s.store.SaveRule(x)
+		if e != nil {
+			writeError(w, 400, e)
+			return
+		}
+		writeJSON(w, 201, saved)
+	default:
+		methodNotAllowed(w)
+	}
+}
+func (s *Server) handleRuleItem(w http.ResponseWriter, r *http.Request) {
+	if s.store == nil {
+		writeError(w, 503, errors.New("SQLite store unavailable"))
+		return
+	}
+	id, e := strconv.ParseInt(strings.TrimPrefix(r.URL.Path, "/api/rules/"), 10, 64)
+	if e != nil {
+		writeError(w, 400, e)
+		return
+	}
+	if r.Method != http.MethodDelete {
+		methodNotAllowed(w)
+		return
+	}
+	c := s.engine.Config()
+	if c.ActiveRuleID != nil && *c.ActiveRuleID == id {
+		_ = s.engine.SetInteractionRule("", false)
+		c = s.engine.Config()
+		c.ActiveRuleID = nil
+		c.RuleEnabled = false
+		_ = s.engine.UpdateLiveConfig(c)
+	}
+	if e = s.store.DeleteRule(id); e != nil {
+		writeError(w, 500, e)
+		return
+	}
+	writeJSON(w, 200, map[string]bool{"ok": true})
+}
+func (s *Server) handleActivateRule(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		methodNotAllowed(w)
+		return
+	}
+	var req struct {
+		Code        string `json:"code"`
+		Enabled     bool   `json:"enabled"`
+		RuleID      *int64 `json:"ruleId"`
+		RuleVersion int    `json:"ruleVersion"`
+	}
+	if e := decodeJSON(r, &req); e != nil {
+		writeError(w, 400, e)
+		return
+	}
+	if e := s.engine.SetInteractionRule(req.Code, req.Enabled); e != nil {
+		writeError(w, 400, e)
+		return
+	}
+	c := s.engine.Config()
+	c.RuleEnabled = req.Enabled
+	c.ActiveRuleID = nil
+	c.ActiveRuleCode = ""
+	if req.Enabled && req.RuleID != nil {
+		c.ActiveRuleID = req.RuleID
+		c.ActiveRuleCode = req.Code
+		c.ActiveRuleVersion = req.RuleVersion
+		if c.ActiveRuleVersion == 0 {
+			c.ActiveRuleVersion = 1
+		}
+	}
+	_ = s.engine.UpdateLiveConfig(c)
+	writeJSON(w, 200, map[string]any{"ok": true, "status": s.engine.Status()})
+}
+func (s *Server) handleSpecies(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		methodNotAllowed(w)
+		return
+	}
+	c := s.engine.Config()
+	writeJSON(w, 200, map[string]any{"species": c.Species, "counts": s.engine.SpeciesCounts()})
+}
+
+func (s *Server) restoreActiveRule() {
+	if s.store == nil {
+		return
+	}
+	c := s.engine.Config()
+	if !c.RuleEnabled {
+		_ = s.engine.SetInteractionRule("", false)
+		return
+	}
+	if c.ActiveRuleCode != "" {
+		_ = s.engine.SetInteractionRule(c.ActiveRuleCode, true)
+		return
+	}
+	if c.ActiveRuleID == nil {
+		_ = s.engine.SetInteractionRule("", false)
+		return
+	}
+	xs, e := s.store.ListRules()
+	if e != nil {
+		return
+	}
+	for _, x := range xs {
+		if x.ID == *c.ActiveRuleID {
+			if e = s.engine.SetInteractionRule(x.Code, true); e != nil {
+				writeLogNoop(e)
+			}
+			return
+		}
+	}
+	_ = s.engine.SetInteractionRule("", false)
+}
+func writeLogNoop(error) {}

@@ -8,3 +8,8 @@
 
 /neural-life
 **/__pycache__/
+/data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.venv/

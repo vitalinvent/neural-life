@@ -27,7 +27,7 @@ spec:
         fsGroup: 10001
       containers:
         - name: engine
-          image: neural-life:0.2.0
+          image: neural-life:0.3.0
           imagePullPolicy: IfNotPresent
           ports:
             - name: http
@@ -44,6 +44,8 @@ spec:
               value: "16"
             - name: LIFE_INITIAL_DENSITY
               value: "0.18"
+            - name: LIFE_INITIAL_MODE
+              value: "uniform"
             - name: LIFE_TARGET_TPS
               value: "20"
             - name: LIFE_MUTATION_RATE
@@ -68,6 +70,8 @@ spec:
               value: "http://127.0.0.1:8091"
             - name: LIFE_CHECKPOINT_DIR
               value: "/data/checkpoints"
+            - name: LIFE_DB_PATH
+              value: "/data/neural-aquarium.sqlite"
             - name: LIFE_AUTOLOAD_CHECKPOINT
               value: "autosave"
           resources:
@@ -93,7 +97,7 @@ spec:
             - name: checkpoint-data
               mountPath: /data
         - name: gpu-worker
-          image: neural-life-gpu:0.2.0
+          image: neural-life-gpu:0.3.0
           imagePullPolicy: IfNotPresent
           ports:
             - name: gpu-http

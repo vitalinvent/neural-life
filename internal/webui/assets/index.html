@@ -14,7 +14,7 @@
   <header class="topbar">
     <a class="brand" href="/" aria-label="Neural Aquarium">
       <span class="brand-mark"><span></span><span></span><span></span><span></span></span>
-      <span><strong>NEURAL <em>AQUARIUM</em></strong><small>EVOLUTION LAB <i>0.2</i></small></span>
+      <span><strong>NEURAL <em>AQUARIUM</em></strong><small>EVOLUTION LAB <i>0.3</i></small></span>
     </a>
     <div class="top-stats">
       <div class="stat"><small>ПОКОЛЕНИЕ</small><b id="generation">0</b></div>
@@ -26,14 +26,14 @@
     </div>
     <div class="top-actions">
       <button id="hide-ui" class="icon-button" title="Скрыть интерфейс (F)" aria-label="Скрыть интерфейс">◉</button>
-      <button id="settings-toggle" class="icon-button" title="Параметры аквариума" aria-label="Настройки">☷</button>
+      <button id="settings-toggle" class="icon-button" title="Параметры аквариума" aria-label="Настройки">☷</button><button id="scripts-toggle" class="icon-button" title="Редактор правил взаимодействия">Скрипты</button>
     </div>
   </header>
 
   <main id="stage" class="stage">
     <canvas id="aquarium" aria-label="Поле нейронного аквариума"></canvas>
     <div id="canvas-overlay" class="canvas-overlay">Загрузка вычислительного поля…</div>
-    <div class="canvas-vignette"></div>
+    <div class="canvas-vignette"></div><div id="species-legend" class="floating-panel" style="position:absolute;left:18px;bottom:54px;padding:10px 14px;z-index:4;font-size:12px;color:#cbd8e4">● Обычные　● Нейтральные　● Хищники</div>
 
     <section id="quickbar" class="floating-panel quickbar">
       <div class="quickbar-top"><span class="live-dot"></span><span>СИМУЛЯЦИЯ</span><button id="minimize-quickbar" class="tiny-icon" title="Свернуть панель">−</button></div>
@@ -71,7 +71,7 @@
       </div>
       <div class="data-row"><span>Минимальный вес</span><b id="weight-min">—</b></div>
       <div class="data-row"><span>Максимальный вес</span><b id="weight-max">—</b></div>
-      <h3>ВНУТРЕННЯЯ ПАМЯТЬ</h3><div id="memory-values" class="vector"></div>
+      <h3>ПАМЯТЬ И СТРУКТУРА ДАННЫХ</h3><div class="data-row"><span id="cell-memory-size">—</span></div><h3>ВНУТРЕННЯЯ ПАМЯТЬ</h3><div id="memory-values" class="vector"></div>
       <h3>ПЕРВЫЕ 64 ВЕСА</h3><div id="weight-values" class="weight-list"></div>
     </aside>
 
@@ -100,7 +100,7 @@
       <div class="preset-row"><button data-grid="256">256²</button><button data-grid="512">512²</button><button data-grid="768">768²</button><button data-grid="1024">1024²</button></div>
       <div class="two-cols"><label class="field-label">Ширина<input id="grid-width" type="number" min="4" max="1024" value="256"></label><label class="field-label">Высота<input id="grid-height" type="number" min="4" max="1024" value="256"></label></div>
       <label class="range-label"><span>Начальная плотность</span><output id="density-value">18%</output><input id="density" type="range" min="0" max="1" step="0.01" value="0.18"></label>
-      <label class="field-label">Seed<input id="seed" type="number" value="42"></label>
+      <label class="field-label">Seed<input id="seed" type="number" value="42"></label><label class="field-label">Первоначальное заполнение<select id="initial-mode"><option value="uniform">Одинаковое (совместимый режим)</option><option value="random">Рандомизированное</option></select></label>
       <button id="reset-btn" class="full-button danger">Создать новое поле</button>
       <p class="note">Новое поле заменит текущее. Сохрани checkpoint перед сбросом. На RTX 3050 6 ГБ начни с 512×512; 768×768 и 1024×1024 могут потребовать снижения GPU batch или перехода на CPU.</p>
     </section>
@@ -113,9 +113,36 @@
       <label class="check-label"><input id="grid-lines" type="checkbox" checked> Линии сетки</label>
     </section>
     <section class="settings-section">
-      <div class="section-title"><span>04</span><h3>СИСТЕМА</h3></div>
-      <div class="system-line"><span>Вычислительный backend</span><b id="backend-detail">CPU</b></div>
-      <div class="system-line"><span>GPU</span><b id="gpu-device">не обнаружен</b></div>
+      <div class="section-title"><span>03</span><h3>ВИДЫ КЛЕТОК</h3></div>
+      <label class="field-label">Распределение и свойства видов (JSON)<textarea id="species-json" rows="10" spellcheck="false"></textarea></label>
+      <button id="apply-species-v3" class="full-button">Применить виды</button>
+      <div id="species-counts" class="system-line"><span>Численность видов</span><b>—</b></div>
+      <p class="note">ID 0 — обычные, 1 — нейтральные, 2 — хищники. FoodMask: бит 0/1/2 разрешает охоту на соответствующий вид. InitialPercent задаёт начальное распределение.</p>
+    </section>
+    <section class="settings-section">
+      <div class="section-title"><span>04</span><h3>КОНФИГУРАЦИИ SQLITE</h3></div>
+      <label class="field-label">Название<input id="config-name" maxlength="80" placeholder="Мой эксперимент"></label>
+      <label class="field-label">Описание<input id="config-description" placeholder="Описание набора параметров"></label>
+      <div class="button-row"><button id="save-config-v3" class="full-button">Сохранить набор</button></div>
+      <select id="saved-config-list" class="field-label"></select>
+      <div class="button-row"><button id="load-config-v3" class="action">Загрузить</button><button id="copy-config-v3" class="action">Копировать</button><button id="delete-config-v3" class="action subtle">Удалить</button></div>
+    </section>
+    <section class="settings-section" id="scripts-section">
+      <div class="section-title"><span>05</span><h3>СКРИПТЫ ВЗАИМОДЕЙСТВИЯ</h3></div>
+      <label class="field-label">Название<input id="rule-name" value="Подпитка от соседа"></label>
+      <label class="field-label">Описание<input id="rule-description" value="Энергия от соседних нейтральных клеток"></label>
+      <label class="field-label">Правило<textarea id="rule-code" rows="5"># Поддерживаемые условия и операции
+when neighbor_species == 1: energy += 0.02
+when neighbor_alive: energy += 0.001</textarea></label>
+      <p class="note">DSL: neighbor_species == 0..7 или neighbor_alive; действие energy += число от -1 до 1. Условия проверяются по четырём соседям. Компиляция выполняется при сохранении, обработка отключена по умолчанию.</p>
+      <button id="save-rule-v3" class="full-button">Сохранить правило</button>
+      <select id="rule-list" class="field-label"></select>
+      <div class="button-row"><button id="activate-rule-v3" class="action">Активировать</button><button id="edit-rule-v3" class="action">Изменить</button><button id="disable-rule-v3" class="action subtle">Отключить</button></div><button id="delete-rule-v3" class="full-button danger">Удалить правило</button>
+    </section>
+    <section class="settings-section">
+      <div class="section-title"><span>06</span><h3>СИСТЕМА</h3></div>
+      <label class="field-label">Вычислительный backend<select id="backend-mode"><option value="auto">Auto — GPU с fallback</option><option value="gpu">GPU — строго CUDA</option><option value="cpu">CPU</option></select></label><div class="system-line"><span>Фактический backend</span><b id="backend-detail">CPU</b></div>
+      <div class="system-line"><span>GPU</span><b id="gpu-device">не обнаружен</b></div><div class="system-line"><span>VRAM свободно / всего</span><b id="gpu-vram">—</b></div>
       <div class="system-line"><span>Точность GPU</span><b id="gpu-precision">—</b></div>
       <div class="system-line"><span>Модель / клетку</span><b id="model-size">—</b></div>
       <div class="system-line"><span>Веса в RAM</span><b id="model-total">—</b></div>

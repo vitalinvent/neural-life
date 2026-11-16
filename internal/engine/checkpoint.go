@@ -13,10 +13,13 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"neural-life/internal/rules"
 )
 
-const checkpointVersion uint16 = 1
-const stateRecordBytes = 1 + 4 + 4 + 16*4
+const checkpointVersion uint16 = 2
+const stateRecordBytesV1 = 1 + 4 + 4 + 16*4
+const stateRecordBytes = 1 + 1 + 4 + 4 + 16*4
 
 type checkpointHeader struct {
 	Version     uint16 `json:"version"`
@@ -120,9 +123,10 @@ func (e *Engine) SaveCheckpoint(dir, name string) (string, error) {
 		if s.Alive {
 			buf[used] = 1
 		}
-		binary.LittleEndian.PutUint32(buf[used+1:], math.Float32bits(s.Energy))
-		binary.LittleEndian.PutUint32(buf[used+5:], s.Age)
-		p := used + 9
+		buf[used+1] = s.Species
+		binary.LittleEndian.PutUint32(buf[used+2:], math.Float32bits(s.Energy))
+		binary.LittleEndian.PutUint32(buf[used+6:], s.Age)
+		p := used + 10
 		for _, v := range s.Memory {
 			binary.LittleEndian.PutUint32(buf[p:], math.Float32bits(v))
 			p += 4
@@ -219,7 +223,7 @@ func (e *Engine) LoadCheckpoint(dir, name string) error {
 		return errors.New("not a Neural Life checkpoint")
 	}
 	version := binary.LittleEndian.Uint16(fixed[4:6])
-	if version != checkpointVersion {
+	if version != 1 && version != checkpointVersion {
 		return fmt.Errorf("unsupported checkpoint version %d", version)
 	}
 	metaLen := binary.LittleEndian.Uint32(fixed[6:10])
@@ -234,13 +238,21 @@ func (e *Engine) LoadCheckpoint(dir, name string) error {
 	if err = json.Unmarshal(meta, &h); err != nil {
 		return fmt.Errorf("decode checkpoint metadata: %w", err)
 	}
-	if h.Version != checkpointVersion {
+	if h.Version != version {
 		return fmt.Errorf("metadata version %d does not match", h.Version)
 	}
 	if h.InputSize != InputSize || h.HiddenSize != HiddenSize || h.OutputSize != OutputSize || h.WeightCount != WeightCount {
 		return fmt.Errorf("checkpoint neural architecture %dx%dx%d (%d weights) is incompatible with this binary", h.InputSize, h.HiddenSize, h.OutputSize, h.WeightCount)
 	}
 	cfg := normalizeCheckpointConfig(meta, h.Config)
+	ruleProgram := rules.Program{}
+	if cfg.RuleEnabled && cfg.ActiveRuleCode != "" {
+		compiled, compileErr := rules.Compile(cfg.ActiveRuleCode)
+		if compileErr != nil {
+			return fmt.Errorf("compile checkpoint interaction rule: %w", compileErr)
+		}
+		ruleProgram = compiled
+	}
 	// Backend selection, GPU endpoint and checkpoint path belong to the running
 	// deployment, not to a portable simulation snapshot. Keep the current
 	// process settings when loading a checkpoint created on another host.
@@ -260,15 +272,24 @@ func (e *Engine) LoadCheckpoint(dir, name string) error {
 	br := bufio.NewReaderSize(gz, 1<<20)
 	n := cfg.Width * cfg.Height
 	states := make([]CellState, n)
-	record := make([]byte, stateRecordBytes)
+	recordBytes := stateRecordBytes
+	if version == 1 {
+		recordBytes = stateRecordBytesV1
+	}
+	record := make([]byte, recordBytes)
 	alive := 0
 	for i := 0; i < n; i++ {
 		if _, err = io.ReadFull(br, record); err != nil {
 			_ = gz.Close()
 			return fmt.Errorf("read cell state %d: %w", i, err)
 		}
-		s := CellState{Alive: record[0] != 0, Energy: math.Float32frombits(binary.LittleEndian.Uint32(record[1:5])), Age: binary.LittleEndian.Uint32(record[5:9])}
-		p := 9
+		species, energyOff, ageOff, memoryOff := uint8(0), 1, 5, 9
+		if version >= 2 {
+			species = record[1]
+			energyOff, ageOff, memoryOff = 2, 6, 10
+		}
+		s := CellState{Alive: record[0] != 0, Species: species, Energy: math.Float32frombits(binary.LittleEndian.Uint32(record[energyOff : energyOff+4])), Age: binary.LittleEndian.Uint32(record[ageOff : ageOff+4])}
+		p := memoryOff
 		for j := 0; j < 16; j++ {
 			s.Memory[j] = math.Float32frombits(binary.LittleEndian.Uint32(record[p : p+4]))
 			p += 4
@@ -300,6 +321,7 @@ func (e *Engine) LoadCheckpoint(dir, name string) error {
 
 	e.mu.Lock()
 	e.cfg = cfg
+	e.ruleProgram = ruleProgram
 	e.states = states
 	e.nextStates = make([]CellState, n)
 	e.weights = weights
@@ -307,6 +329,18 @@ func (e *Engine) LoadCheckpoint(dir, name string) error {
 	e.birthDir = make([]uint8, n)
 	e.generation = h.Generation
 	e.alive = alive
+	e.predatorAlive = 0
+	e.speciesCounts = [8]int{}
+	for _, st := range states {
+		if st.Alive {
+			if int(st.Species) < len(e.speciesCounts) {
+				e.speciesCounts[st.Species]++
+			}
+			if speciesByID(cfg, st.Species).CanConsume {
+				e.predatorAlive++
+			}
+		}
+	}
 	e.running = false
 	e.lastStep = 0
 	e.lastGenerationAt = time.Time{}

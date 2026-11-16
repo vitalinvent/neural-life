@@ -1,260 +1,115 @@
-# Neural Aquarium 0.2 — CUDA + WebGL
+# Neural Aquarium 0.3.0
 
-Экспериментальный нейронный клеточный автомат. Каждая клетка хранит собственную небольшую MLP-нейросеть, внутреннюю память и энергетическое состояние. Go управляет поколениями и правилами популяции, PyTorch выполняет пакетный forward pass на RTX 3050, браузер рисует поле через WebGL 2.
+Надстройка над 0.2.0 без замены Go Engine, CUDA worker и WebGL renderer.
 
-Это исследовательская модель, а не биологическая нейросеть и не классическая «Игра жизни». В этой версии эволюция происходит за счёт наследования весов, случайных мутаций, энергетики, выживания и размножения. Backpropagation и обучение на датасете не используются.
+## Новое в 0.3
 
-## Что добавлено в версии 0.2
+- CPU/GPU/Auto переключатель. В `GPU` режиме ошибка CUDA останавливает поколение и не разрешает тихо перейти на CPU; `Auto` допускает fallback с `gpuReason`. В статус добавлены имя GPU и свободная/общая VRAM.
+- SQLite-хранилище именованных конфигураций и пользовательских правил. SQLite вызывается только при CRUD, не в поколении.
+- Три вида клеток: обычные (ID 0), нейтральные (ID 1), хищники (ID 2). Параметры видов находятся в `Config.Species`: цвет, описание, размножение, поглощение, FoodMask, EnergyGain и InitialPercent.
+- Хищник выбирает добычу через `FoodMask`: bit 0 — обычные, bit 1 — нейтральные, bit 2 — хищники.
+- Начальный режим `uniform` сохраняет прежнее поведение; `random` дополнительно разнообразит веса, память, энергию и распределение видов при воспроизводимом Seed; `uniform` оставляет все стартовые клетки обычным видом, как в 0.2.
+- Пользовательский DSL компилируется при сохранении/активации и исполняется отдельным этапом только при `RuleEnabled=true`; исходник и версия активного правила также входят в checkpoint. Кнопка «Скрипты» открывает редактор прямо из верхней панели.
+- Checkpoint v2 сохраняет SpeciesID; загрузчик принимает v1 и присваивает старым клеткам SpeciesID=0.
+- Формат кадра NLF2: 3 байта на клетку (alive, energy, species). UI по-прежнему читает NLF1.
+- Инспектор показывает логические размеры весов/памяти/структуры, объём GPU-копии и общие backing arrays. `len` — весов на клетку; `cap` показывает реальную ёмкость среза в общей плотной матрице (не отдельную аллокацию клетки). Общие объёмы backing arrays выводятся отдельно.
 
-- **CUDA backend.** PyTorch sidecar хранит веса всех клеток в VRAM в FP16. Между поколениями Go передаёт только входные признаки клеток и получает результаты нейросетей.
-- **Синхронизация потомков.** Видеокарта копирует веса родителя новой клетке прямо в VRAM. Из Go передаются только индексы и значения изменившихся весов.
-- **Проверка VRAM.** Перед загрузкой модели движок оценивает потребность в видеопамяти и оставляет резерв 768 MiB. В режиме `auto` при нехватке VRAM автоматически используется CPU, причина показывается в интерфейсе.
-- **WebGL 2.** Поле передаётся в браузер компактной текстурой `NLF1` и рисуется одним GPU-шейдером, без JavaScript-цикла по каждой клетке.
-- **Интерфейс для большого поля.** Настройки и инспектор клетки на широком экране располагаются справа от поля и уменьшают его область просмотра, а не закрывают клетки. Есть zoom, pan, подсветка энергии, цветовые настройки, выбор клетки и запись WebM.
-- **Настройки в реальном времени.** Скорость, мутации, пороги выживания и размножения, расход и восстановление энергии меняются без остановки расчёта.
-- **Автоматическая частота кадров.** Около 30 FPS для поля 512×512; для более крупных полей частота снижается, чтобы не перегружать сеть и браузер.
+## Ограничение DSL
 
-## Архитектура
-
-```text
-Браузер
-  └── WebGL 2 Canvas + REST polling
-       │ компактная текстура поля
-       ▼
-Go Engine :8080
-  ├── состояние клеток и авторитетные FP32-веса в RAM
-  ├── подготовка признаков соседей (CPU workers)
-  ├── правила энергии, выживания и размножения
-  ├── checkpoint / REST API / Prometheus
-  └── GPU client :8091
-       │ векторы признаков и редкие патчи потомков
-       ▼
-PyTorch CUDA sidecar
-  ├── веса клеточных MLP постоянно находятся в VRAM
-  ├── пакетный torch.bmm + tanh
-  └── результат возвращается в Go
-```
-
-RTX 3050 выполняет нейросетевые вычисления. WebGL использует графический адаптер браузера для отрисовки; это отдельная нагрузка, не CUDA.
-
-В текущей версии задействуется **одна NVIDIA GPU**. Разделение одного аквариума между двумя RTX 3050 пока не реализовано.
-
-## Модель клетки
+Это намеренно безопасный и небольшой язык формул, а не Python/JavaScript. Поддерживается:
 
 ```text
-Вход:       29 float32
-Скрытый:    64 tanh
-Выход:      27 tanh
-Весов:      3 675 float32 = 14 700 байт на клетку
+# Добавить энергию от соседей-нейтралов
+when neighbor_species == 1: energy += 0.02
+when neighbor_alive: energy += 0.001
 ```
 
-Вход содержит живучесть и энергию клетки, возраст, состояние восьми соседей, среднюю энергию соседей и 16 элементов внутренней памяти.
+Условия: `neighbor_alive`, `neighbor_species == 0..7`. Действие: `energy += число` в диапазоне -1..1. Проверяются четыре ортогональных соседа. Нет доступа к файловой системе, сети, произвольному коду или прямой записи весов. Это не исполняет произвольные `cell_top.weights[1]` выражения; такой язык потребовал бы более строгой модели sandbox и компилятора.
 
-Выходы управляют выживанием, изменением энергии, обновлением внутренней памяти, оценкой размножения и направлением поиска свободной соседней клетки.
+## SQLite
 
-Поколение синхронное: все клетки читают старое состояние и записывают результат в новый буфер. Только после обработки всего поля буферы меняются местами. Поэтому новая клетка не влияет на расчёты соседей в том же поколении.
+Путь по умолчанию: `./data/neural-aquarium.sqlite`; в контейнере `/data/neural-aquarium.sqlite`.
 
-## Оценка памяти и размеры поля
+SQLite реализован через `python3` и стандартный модуль `sqlite3`, запускаемый только при операциях CRUD. Для нативного запуска нужен Python 3.10+; для контейнера Python 3 добавлен в runtime image. Это исключает SQLite из горячего цикла, но CRUD-команда запускает отдельный короткоживущий Python-процесс.
 
-Для текущего узла `aidev` (E5-2629 v3, 128 ГБ RAM, RTX 3050 6 ГБ):
-
-| Поле | Клеток | FP32-веса в RAM | FP16-веса в VRAM | Режим |
-|---|---:|---:|---:|---|
-| 256×256 | 65 536 | 0,90 GiB | 0,45 GiB | Первый тест GPU |
-| 512×512 | 262 144 | 3,59 GiB | 1,79 GiB | Рекомендуемый старт |
-| 768×768 | 589 824 | 8,08 GiB | 4,03 GiB | Может поместиться, зависит от свободной VRAM |
-| 1024×1024 | 1 048 576 | 14,38 GiB | 7,19 GiB | Для RTX 3050 6 ГБ — CPU fallback |
-
-Это только веса. Дополнительно нужны состояния клеток, входные и выходные буферы, CUDA context, рабочая память PyTorch, кадры UI, ОС и память checkpoint-операций. Поэтому цифры не гарантируют конкретный FPS или скорость поколения.
-
-Начинай с **512×512**. После проверки `nvidia-smi` можно попробовать 768×768. Поле 1024×1024 разрешено лимитом приложения, но на RTX 3050 6 ГБ должно перейти на CPU. Максимальный лимит проекта — 1,1 млн клеток.
-
-Go хранит авторитетные веса в FP32 в RAM, GPU использует копию FP16. Поэтому GPU-модель занимает примерно половину объёма FP32-весов.
-
-## Требования к `aidev`
-
-- Ubuntu 24.04, работающий K3s worker `aidev`.
-- NVIDIA driver; команда `nvidia-smi` должна видеть RTX 3050.
-- NVIDIA Container Toolkit, настроенный для K3s/containerd.
-- NVIDIA Device Plugin; нода должна рекламировать `nvidia.com/gpu`.
-- RuntimeClass `nvidia` (манифест использует `runtimeClassName: nvidia`).
-- Docker, `kubectl`, `k3s`, Go 1.23+.
-- Браузер с WebGL 2.
-
-CUDA sidecar собран на базе `pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime`. При первой сборке требуется скачать большой PyTorch CUDA image (порядка нескольких гигабайт) и иметь свободное место на диске.
-
-## Установка в существующий K3s
-
-Манифесты рассчитаны на твою лабораторию:
-
-- control node `minibox`: `192.168.6.38`;
-- вычислительная нода `aidev`: `192.168.6.22`;
-- namespace `life`;
-- label вычислительной ноды `lab.role=compute`;
-- NodePort `30090`;
-- PVC `neural-life-checkpoints`, 30 GiB;
-- один выделенный NVIDIA GPU для PyTorch sidecar.
-
-### 1. Проверить видеокарту и K3s
-
-На `aidev`:
-
-```bash
-nvidia-smi
-kubectl get nodes -o wide
-kubectl -n nvidia-device-plugin get pods -o wide
-kubectl get runtimeclass
-kubectl describe node aidev | grep -A5 -B3 -E 'nvidia.com/gpu|Capacity|Allocatable'
-```
-
-На ноде должен быть доступен `nvidia.com/gpu`, а RuntimeClass `nvidia` должен существовать. Если их нет, сначала исправь NVIDIA Container Toolkit / Device Plugin. Не убирай `runtimeClassName: nvidia`, пока другой рабочий runtime не настроен.
-
-### 2. Распаковать проект
-
-Скопируй архив на `aidev`, затем:
-
-```bash
-mkdir -p ~/dev/go
-cd ~/dev/go
-unzip neural-aquarium-0.2.0.zip
-cd neural-life
-```
-
-### 3. Собрать и развернуть контейнеры
-
-```bash
-cd ~/dev/go/neural-life
-go test ./...
-chmod +x scripts/build-load-deploy.sh
-./scripts/build-load-deploy.sh
-```
-
-Скрипт:
-
-1. Проверяет Go-тесты.
-2. Собирает Go Engine и CUDA/PyTorch sidecar.
-3. Импортирует оба образа в containerd локальной K3s-ноды.
-4. Создаёт namespace, PVC, Deployment и Service.
-5. Ожидает завершения rollout.
-
-Скрипт запускай на `aidev`, где доступна команда `k3s`; `kubectl` должен быть настроен на управление твоим кластером.
-
-Открыть UI:
-
-```text
-http://192.168.6.22:30090
-```
-
-### 4. Проверить, что реально используется CUDA
-
-```bash
-kubectl -n life get pods -o wide
-kubectl -n life logs deploy/neural-life -c gpu-worker -f
-kubectl -n life logs deploy/neural-life -c engine -f
-curl -fsS http://192.168.6.22:30090/api/status
-watch -n 1 nvidia-smi
-```
-
-В `/api/status` ожидается `"backend":"CUDA"`, название GPU и `"gpuPrecision":"fp16"`. В UI появится индикатор `CUDA`.
-
-Если `backend` равен `CPU`, смотри `gpuReason`, логи sidecar, Device Plugin и RuntimeClass. При `LIFE_BACKEND=auto` движок продолжает работу на CPU, если CUDA отсутствует или памяти видеокарты недостаточно.
-
-### 5. Полезные команды K3s
-
-```bash
-kubectl -n life get pods,svc,pvc -o wide
-kubectl -n life describe pod -l app.kubernetes.io/name=neural-life
-kubectl -n life logs deploy/neural-life -c gpu-worker --tail=100
-kubectl -n life logs deploy/neural-life -c engine --tail=100
-kubectl -n life rollout restart deployment/neural-life
-curl http://192.168.6.22:30090/metrics
-```
-
-В Deployment установлено 16 CPU workers как исходная настройка для текущего E5-2629 v3. После установки E5-2696 v3 можно экспериментально поднять число до 24–32 и сравнить фактическое время поколения.
-
-## Локальный запуск
-
-### Только CPU
+## Нативная установка на aidev
 
 ```bash
 sudo apt update
-sudo apt install -y golang-go
+sudo apt install -y golang-go python3 python3-venv python3-pip curl
 cd ~/dev/go/neural-life
-go test ./...
-LIFE_ADDR=:8080 LIFE_WIDTH=128 LIFE_HEIGHT=128 LIFE_WORKERS=12 \
-  LIFE_BACKEND=cpu LIFE_CHECKPOINT_DIR=./checkpoints \
-  go run ./cmd/life-engine
+go test -race ./...
+go vet ./...
+mkdir -p data checkpoints
+export LIFE_ADDR=:8080
+export LIFE_WIDTH=512 LIFE_HEIGHT=512 LIFE_WORKERS=16
+export LIFE_BACKEND=auto
+export LIFE_GPU_URL=http://127.0.0.1:8091
+export LIFE_DB_PATH=./data/neural-aquarium.sqlite
+export LIFE_CHECKPOINT_DIR=./checkpoints
+```
+
+Сначала запустить CUDA worker (если установлен PyTorch CUDA environment):
+
+```bash
+cd ~/dev/go/neural-life/gpu-worker
+python3 -m venv .venv
+source .venv/bin/activate
+# Установить CUDA-сборку PyTorch, совместимую с NVIDIA driver
+pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cu124
+pip install -r requirements.txt
+python server.py
+```
+
+Либо запустить оба процесса одним скриптом. Если в `.env` задан `LIFE_BACKEND=auto`, скрипт сохранит Auto; для строгого GPU режима укажи `LIFE_BACKEND=gpu` (тогда CPU fallback запрещён):
+
+```bash
+cd ~/dev/go/neural-life
+chmod +x scripts/run-native-gpu.sh
+./scripts/run-native-gpu.sh
+```
+
+Для отладки в GoLand: запусти `python3 gpu-worker/server.py` в отдельном терминале, затем создай Go Run Configuration с Package path `./cmd/life-engine`, Working directory `~/dev/go/neural-life` и environment variables `LIFE_ADDR=:8080`, `LIFE_BACKEND=gpu`, `LIFE_GPU_URL=http://127.0.0.1:8091`, `LIFE_DB_PATH=./data/neural-aquarium.sqlite`, `LIFE_CHECKPOINT_DIR=./checkpoints`. Теперь можно ставить breakpoints в Go Engine, а CUDA worker работает отдельно.
+
+В другом терминале при обычном запуске:
+
+```bash
+cd ~/dev/go/neural-life
+go run ./cmd/life-engine
 ```
 
 UI: `http://192.168.6.22:8080`.
 
-### GPU через Docker
+## K3s
 
-Нужны Docker и NVIDIA Container Toolkit, настроенный для Docker:
+На `aidev`:
 
 ```bash
 cd ~/dev/go/neural-life
-cp .env.example .env
-nano .env
-# Для первого теста установи 256x256 или 512x512
-chmod +x scripts/run-local-gpu.sh
-./scripts/run-local-gpu.sh
+go test -race ./...
+chmod +x scripts/build-load-deploy.sh
+./scripts/build-load-deploy.sh
 ```
 
-Скрипт запускает CUDA sidecar на `127.0.0.1:8091`, компилирует Go Engine и запускает UI/API на порту 8080. При завершении Go-процесса sidecar удаляется.
+Открыть `http://192.168.6.22:30090`. SQLite и checkpoint используют существующий PVC `/data`.
 
-Проверить sidecar отдельно:
+## API
+
+- `GET/POST /api/saved-configs` — список/создание/обновление конфигураций.
+- `DELETE /api/saved-configs/{id}` — удалить.
+- `POST /api/saved-configs/{id}/load` — загрузить.
+- `GET/POST /api/rules` — список/сохранение правила (код компилируется для валидации).
+- `DELETE /api/rules/{id}` — удалить.
+- `POST /api/rules/activate` — `{ "code": "...", "enabled": true, "ruleId": 1 }`.
+- `GET /api/species` — описания видов и численность.
+- `GET /api/cells/{id}` — инспектор с оценкой памяти.
+- `GET /api/frame` — NLF2; UI совместим с NLF1.
+
+## Проверки
 
 ```bash
-docker build -f Dockerfile.gpu -t neural-life-gpu:0.2.0 .
-docker run --rm --gpus all -p 8091:8091 neural-life-gpu:0.2.0
-curl http://127.0.0.1:8091/health
+go test -race ./...
+go vet ./...
 ```
 
-## Управление в UI
-
-- **Старт / Пауза / Шаг** — запуск, пауза и один шаг поколения.
-- **Dump** — остановить расчёт и сохранить `autosave.nlc`.
-- **Видео** — начать/остановить запись WebM с Canvas.
-- **Сохранить / Загрузить** — сохранить checkpoint под именем или загрузить имеющийся.
-- **Скорость** — целевое число поколений в секунду. Фактическая скорость зависит от времени вычисления; она показывается отдельно.
-- **Доля мутаций / Сила мутации** — вероятность и амплитуда изменений весов потомка.
-- **Порог выживания / Порог размножения** — регулируют сигналы нейросети.
-- **Расход / Восстановление энергии** — регулируют энергетический баланс клеток.
-- **CPU workers** — число параллельных CPU workers; применяется кнопкой «Применить параметры».
-- **Новое поле** — ширина, высота, начальная плотность и seed. Сброс заменяет текущую популяцию; сначала сохрани checkpoint.
-- **Инспектор клетки** — клик по клетке показывает координаты, возраст, энергию, память и статистику весов.
-- **Zoom / Pan** — колесо мыши масштабирует, перетаскивание перемещает поле, `⌗` вписывает всё поле.
-- **F** — скрыть/показать интерфейс; `Esc` закрывает настройки.
-
-На широком экране настройки и инспектор располагаются справа и не закрывают поле: область Canvas сужается под панели. На телефоне панели накладываются поверх поля из-за ограниченной ширины. Цвета и параметры отображения относятся к браузеру и не сохраняются в checkpoint.
-
-## REST API
-
-| Метод | Путь | Назначение |
-|---|---|---|
-| GET | `/healthz` | Проверка Go Engine |
-| GET | `/api/status` | Поколение, популяция, скорость, backend |
-| GET/POST | `/api/config` | Чтение и изменение live-параметров |
-| GET | `/api/frame` | Бинарный кадр `NLF1` для WebGL |
-| GET | `/api/cells/{id}` | Состояние и статистика одной клетки |
-| POST | `/api/control/start` | Запустить эволюцию |
-| POST | `/api/control/pause` | Приостановить расчёт |
-| POST | `/api/control/step` | Выполнить одно поколение |
-| POST | `/api/control/reset` | Создать новое поле |
-| POST | `/api/control/stop` | Пауза и сохранение `autosave.nlc` |
-| GET | `/api/checkpoints` | Список checkpoint |
-| POST | `/api/checkpoints/save` | Сохранить checkpoint |
-| POST | `/api/checkpoints/load` | Загрузить checkpoint |
-| GET | `/metrics` | Метрики Prometheus |
-
-## Ограничения этой версии
-
-1. CUDA ускоряет только forward pass нейросетей. Подготовка соседей, логика популяции, checkpoint и авторитетные FP32-веса находятся на CPU.
-2. GPU-хранилище использует FP16-копию весов; небольшие расхождения с CPU FP32 ожидаемы.
-3. Разделения одного поля между несколькими GPU/узлами пока нет. Текущий Pod резервирует одну видеокарту.
-4. NATS и PostgreSQL не входят в горячий цикл расчёта. В этой версии состояния клеток живут в RAM, checkpoint сохраняется на PVC/NVMe. Это сделано, чтобы не передавать миллионы клеточных состояний через брокер.
-5. Эволюция пока основана на наследовании и случайных мутациях; нейросети не обучаются через backpropagation.
-6. Checkpoint старого MVP совместим, пока архитектура клетки остаётся 29→64→27 с 3 675 весами. Новые поля настроек для старых файлов получают значения по умолчанию.
-
-Рекомендуемый первый запуск — 512×512, одна RTX 3050 6 ГБ, 16 CPU workers, `LIFE_BACKEND=auto`. Сначала проверь индикатор CUDA и `nvidia-smi`, затем постепенно увеличивай поле и сравнивай `actualTps`.
+CUDA нужно подтвердить на реальной RTX 3050 командой `nvidia-smi` и `/api/status`; эта среда не имеет физической NVIDIA GPU. GPU worker и существующий протокол 0.2 не переписывались.
