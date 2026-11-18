@@ -7,13 +7,13 @@ command -v nvidia-smi >/dev/null || { echo "nvidia-smi is not available on this 
 
 if [[ -f .env ]]; then set -a; source .env; set +a; fi
 mkdir -p "${LIFE_CHECKPOINT_DIR:-./checkpoints}"
-docker build -f Dockerfile.gpu -t neural-life-gpu:0.3.0 .
+docker build -f Dockerfile.gpu -t neural-life-gpu:0.4.1 .
 docker rm -f neural-life-gpu >/dev/null 2>&1 || true
 docker run -d --rm --name neural-life-gpu --gpus all \
   -p 127.0.0.1:8091:8091 \
   -e LIFE_GPU_ADDR=0.0.0.0 -e LIFE_GPU_PORT=8091 \
   -e LIFE_GPU_PRECISION=fp16 -e LIFE_GPU_BATCH_CELLS=32768 \
-  neural-life-gpu:0.3.0 >/dev/null
+  neural-life-gpu:0.4.1 >/dev/null
 cleanup(){ docker rm -f neural-life-gpu >/dev/null 2>&1 || true; }
 trap cleanup EXIT INT TERM
 for _ in $(seq 1 60); do

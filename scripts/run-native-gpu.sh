@@ -18,7 +18,6 @@ mkdir -p "${LIFE_CHECKPOINT_DIR:-./checkpoints}" "$(dirname "${LIFE_DB_PATH:-./d
 export LIFE_GPU_ADDR=127.0.0.1 LIFE_GPU_PORT=8091
 export LIFE_GPU_URL="${LIFE_GPU_URL:-http://127.0.0.1:8091}"
 export LIFE_BACKEND="${LIFE_BACKEND:-gpu}"
-export LIFE_CHECKPOINT_DIR=/home/multiuser/dev/go/neural-life/checkpoints
 python3 gpu-worker/server.py & GPU_PID=$!
 cleanup(){ kill "$GPU_PID" 2>/dev/null || true; wait "$GPU_PID" 2>/dev/null || true; }
 trap cleanup EXIT INT TERM

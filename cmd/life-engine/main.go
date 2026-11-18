@@ -25,7 +25,7 @@ func main() {
 		Height:            envInt("LIFE_HEIGHT", 128),
 		Workers:           workers,
 		InitialDensity:    envFloat("LIFE_INITIAL_DENSITY", 0.18),
-		InitialMode:       envString("LIFE_INITIAL_MODE", "uniform"),
+		InitialMode:       envString("LIFE_INITIAL_MODE", "random"),
 		TargetTPS:         envFloat("LIFE_TARGET_TPS", 5),
 		MutationRate:      envFloat("LIFE_MUTATION_RATE", 0.001),
 		MutationStrength:  envFloat("LIFE_MUTATION_STRENGTH", 0.12),

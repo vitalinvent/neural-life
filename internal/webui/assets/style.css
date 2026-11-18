@@ -13,3 +13,7 @@
 @media(min-width:1100px){.drawer-backdrop{display:none}}
 .ui-hidden .settings-drawer{transform:translateX(105%)}
 .ui-hidden .drawer-backdrop{opacity:0;pointer-events:none}
+
+/* Neural Aquarium 0.4.1 species laboratory */
+.species-editor{display:grid;gap:10px}.species-card{border:1px solid rgba(130,170,200,.18);border-radius:12px;padding:10px;background:rgba(8,20,32,.55)}.species-card summary{cursor:pointer;font-weight:700;color:#d9e8f4;padding:5px}.species-fields{display:grid;grid-template-columns:1fr 1fr;gap:8px;padding:10px 0}.species-fields .field-label{font-size:11px}.species-fields input{min-width:0}.species-statistics{display:grid;gap:6px;margin-top:8px}.species-stat-row{font:11px/1.5 'DM Mono',monospace;color:#b7cad8;padding:7px;border-radius:7px;background:rgba(100,150,180,.08)}.trait-definitions{display:grid;gap:4px;margin-top:8px}.species-editor details[open] summary{margin-bottom:5px}@media(max-width:700px){.species-fields{grid-template-columns:1fr}}
+.food-mask-editor{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:8px;padding:8px;border-radius:8px;background:rgba(90,140,170,.08)}.food-mask-editor strong{width:100%;font-size:11px;color:#c7d9e6}.food-mask-editor .check-label{font-size:11px;margin:0}

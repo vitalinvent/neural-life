@@ -52,14 +52,20 @@ void main(){
   vec2 local=fract(pos);
   vec2 sampleUV=vec2((cell.x+0.5)/u_grid.x,(cell.y+0.5)/u_grid.y);
   vec3 data=texture(u_field,sampleUV).rgb;
-  float alive=step(0.5/255.0,data.r);
+  // RGB8 textures expose bytes normalized to 0..1. The wire format stores
+  // alive as a compact 0/1 byte, so decode it back to a binary mask.
+  float alive=step(0.5,data.r*255.0);
   float energy=data.g;
   float species=floor(data.b*255.0+0.5);
   vec3 speciesColor=u_speciesColors[int(clamp(species,0.0,7.0))];
-  vec3 color=mix(u_deadColor,mix(u_aliveColor,speciesColor,0.72),alive);
+  vec3 speciesBase=mix(u_aliveColor,speciesColor,0.82);
+  vec3 color=mix(u_deadColor,speciesBase,alive);
   if(u_energyMode==1 && alive>0.5){
-    vec3 low=vec3(0.16,0.42,0.84), high=vec3(0.34,0.98,0.68);
-    color=mix(low,high,energy);
+    // Encode energy as brightness/tint without discarding the species hue.
+    float brightness=mix(0.32,1.12,energy);
+    vec3 energyTint=mix(vec3(0.22,0.36,0.92),vec3(0.86,1.0,0.58),energy);
+    vec3 energyColor=speciesBase*brightness;
+    color=mix(energyColor,energyColor*energyTint,0.16);
   }
   if(alive>0.5 && u_glow>0.001){
     float edge=min(min(local.x,1.0-local.x),min(local.y,1.0-local.y));
@@ -169,7 +175,7 @@ async function pollStatus() {
 async function inspectCell(id){
   try{const c=await request(`/api/cells/${id}`);state.selected=id;$('inspector').hidden=false;document.body.classList.add('inspector-open');
     $('cell-id').textContent=`Клетка #${c.id.toLocaleString()}`;$('cell-coords').textContent=`x ${c.x} · y ${c.y}`;$('cell-state-label').textContent=c.alive?'АКТИВНАЯ':'СПЯЩАЯ';$('cell-state-dot').className=`live-dot ${c.alive?'':'inactive'}`;
-    $('cell-age').textContent=c.age.toLocaleString();$('cell-energy').textContent=c.energy.toFixed(4);$('cell-weights-count').textContent=c.weightCount.toLocaleString();$('weight-mean').textContent=c.meanAbsWeight.toFixed(5);$('weight-min').textContent=c.minWeight.toFixed(4);$('weight-max').textContent=c.maxWeight.toFixed(4);if($('cell-memory-size'))$('cell-memory-size').textContent=`Веса len/cap: ${c.weightLen.toLocaleString()}/${c.weightCap.toLocaleString()} · память len/cap: ${c.memoryLen}/${c.memoryCap} · состояния: ${c.stateArrayLen.toLocaleString()}/${c.stateArrayCap.toLocaleString()} · логические веса: ${fmtBytes(c.weightLogicalBytes)} · память: ${fmtBytes(c.memoryLogicalBytes)} · структура Go: ${fmtBytes(c.cellStructBytes)} · CPU-массивы весов: ${fmtBytes(c.cpuBackingArrayBytes)} · массив состояний: ${fmtBytes(c.stateBackingArrayBytes)} · RAM на клетку: ${fmtBytes(c.cpuArrayShareBytes+c.stateLogicalBytes)} · GPU-копия: ${fmtBytes(c.gpuCopyBytes)}`;
+    $('cell-age').textContent=c.age.toLocaleString();$('cell-energy').textContent=c.energy.toFixed(4);if($('cell-stamina'))$('cell-stamina').textContent=Number(c.stamina??0).toFixed(4);$('cell-weights-count').textContent=c.weightCount.toLocaleString();$('weight-mean').textContent=c.meanAbsWeight.toFixed(5);$('weight-min').textContent=c.minWeight.toFixed(4);$('weight-max').textContent=c.maxWeight.toFixed(4);if($('cell-memory-size'))$('cell-memory-size').textContent=`Веса len/cap: ${c.weightLen.toLocaleString()}/${c.weightCap.toLocaleString()} · память len/cap: ${c.memoryLen}/${c.memoryCap} · состояния: ${c.stateArrayLen.toLocaleString()}/${c.stateArrayCap.toLocaleString()} · логические веса: ${fmtBytes(c.weightLogicalBytes)} · память: ${fmtBytes(c.memoryLogicalBytes)} · структура Go: ${fmtBytes(c.cellStructBytes)} · CPU-массивы весов: ${fmtBytes(c.cpuBackingArrayBytes)} · массив состояний: ${fmtBytes(c.stateBackingArrayBytes)} · RAM на клетку: ${fmtBytes(c.cpuArrayShareBytes+c.stateLogicalBytes)} · GPU-копия: ${fmtBytes(c.gpuCopyBytes)}`;
     $('memory-values').innerHTML=c.memory.map((v,i)=>`<span title="Memory ${i}">${i}: ${v.toFixed(2)}</span>`).join('');$('weight-values').innerHTML=c.firstWeights.map((v,i)=>`<span title="weight ${i}">${v.toFixed(3)}</span>`).join('');render();
   }catch(e){toast(`Клетка: ${e.message}`);}
 }
@@ -232,12 +238,61 @@ async function refreshSavedConfigs(){const r=await request('/api/saved-configs')
 async function refreshRules(){const r=await request('/api/rules');const sel=$('rule-list');if(!sel)return;sel.innerHTML='';for(const x of r.items){const o=document.createElement('option');o.value=x.id;o.textContent=x.name;sel.append(o)}if(selectedRuleId)sel.value=String(selectedRuleId)}
 window.addEventListener('DOMContentLoaded',()=>{
  if($('save-config-v3'))$('save-config-v3').onclick=async()=>{try{const cfg=await request('/api/config');const saved=await post('/api/saved-configs',{id:selectedConfigId||0,name:$('config-name').value||`Эксперимент ${new Date().toLocaleString()}`,description:$('config-description').value,config:cfg,activeRuleId:cfg.activeRuleId??null});selectedConfigId=saved.id;await refreshSavedConfigs();toast(`Конфигурация сохранена: ${saved.name}`)}catch(e){toast(e.message)}};
- if($('load-config-v3'))$('load-config-v3').onclick=async()=>{try{selectedConfigId=Number($('saved-config-list').value);const all=await request('/api/saved-configs');const item=all.items.find(x=>x.id===selectedConfigId);if(item){$('config-name').value=item.name;$('config-description').value=item.description}await post(`/api/saved-configs/${selectedConfigId}/load`);const c=await request('/api/config');if($('species-json'))$('species-json').value=JSON.stringify(c.species||[],null,2);state.speciesColors=speciesPalette(c.species||[]);syncConfigControls(c);toast('Конфигурация загружена')}catch(e){toast(e.message)}};
+ if($('load-config-v3'))$('load-config-v3').onclick=async()=>{try{selectedConfigId=Number($('saved-config-list').value);const all=await request('/api/saved-configs');const item=all.items.find(x=>x.id===selectedConfigId);if(item){$('config-name').value=item.name;$('config-description').value=item.description}await post(`/api/saved-configs/${selectedConfigId}/load`);const c=await request('/api/config');if($('species-json'))$('species-json').value=JSON.stringify(c.species||[],null,2);state.speciesColors=speciesPalette(c.species||[]);syncConfigControls(c);loadSpeciesEditorV4(c);toast('Конфигурация загружена')}catch(e){toast(e.message)}};
  if($('copy-config-v3'))$('copy-config-v3').onclick=async()=>{try{const all=await request('/api/saved-configs');const item=all.items.find(x=>x.id===Number($('saved-config-list').value));if(!item)throw new Error('Выбери конфигурацию');await post(`/api/saved-configs/${item.id}/load`);$('config-name').value=item.name+' — копия';$('config-description').value=item.description;selectedConfigId=null;toast('Копия готова к сохранению')}catch(e){toast(e.message)}};
  if($('delete-config-v3'))$('delete-config-v3').onclick=async()=>{try{await request(`/api/saved-configs/${$('saved-config-list').value}`,{method:'DELETE'});if(selectedConfigId===Number($('saved-config-list').value))selectedConfigId=null;await refreshSavedConfigs();toast('Конфигурация удалена')}catch(e){toast(e.message)}};
  if($('save-rule-v3'))$('save-rule-v3').onclick=async()=>{try{const x=await post('/api/rules',{id:selectedRuleId||0,name:$('rule-name').value,description:$('rule-description').value,code:$('rule-code').value,version:selectedRuleId?selectedRuleVersion+1:1});selectedRuleId=x.id;selectedRuleVersion=x.version;await refreshRules();toast(`Правило сохранено: ${x.name}`)}catch(e){toast(e.message)}};
  if($('activate-rule-v3'))$('activate-rule-v3').onclick=async()=>{try{const r=await request('/api/rules');const x=r.items.find(v=>String(v.id)===$('rule-list').value);if(!x)throw new Error('Выбери правило');await post('/api/rules/activate',{code:x.code,enabled:true,ruleId:x.id,ruleVersion:x.version});toast('Правило активно')}catch(e){toast(e.message)}};
  if($('edit-rule-v3'))$('edit-rule-v3').onclick=async()=>{try{const r=await request('/api/rules');const x=r.items.find(v=>String(v.id)===$('rule-list').value);if(!x)throw new Error('Выбери правило');selectedRuleId=x.id;selectedRuleVersion=x.version;$('rule-name').value=x.name;$('rule-description').value=x.description;$('rule-code').value=x.code;toast('Правило загружено в редактор')}catch(e){toast(e.message)}};if($('delete-rule-v3'))$('delete-rule-v3').onclick=async()=>{try{await request(`/api/rules/${$('rule-list').value}`,{method:'DELETE'});selectedRuleId=null;await refreshRules();toast('Правило удалено')}catch(e){toast(e.message)}};
  if($('disable-rule-v3'))$('disable-rule-v3').onclick=async()=>{try{await post('/api/rules/activate',{code:'',enabled:false});toast('Пользовательские правила отключены')}catch(e){toast(e.message)}};
- refreshSavedConfigs().catch(()=>{});refreshRules().catch(()=>{});request('/api/config').then(c=>{if($('species-json'))$('species-json').value=JSON.stringify(c.species||[],null,2);state.speciesColors=speciesPalette(c.species||[]);syncConfigControls(c)}).catch(()=>{});if($('apply-species-v3'))$('apply-species-v3').onclick=async()=>{try{const species=JSON.parse($('species-json').value);await post('/api/config',{species});state.speciesColors=speciesPalette(species);toast('Виды клеток применены')}catch(e){toast(e.message)}};setInterval(async()=>{try{const r=await request('/api/species');if($('species-counts'))$('species-counts').textContent='Численность видов: '+r.species.map(x=>`${x.name}: ${r.counts[x.id]||0}`).join(' · ');const legend=$('species-legend');if(legend){legend.replaceChildren();for(const sp of r.species){const item=document.createElement('span');item.style.color=sp.color;item.style.marginRight='12px';item.textContent=`● ${sp.name}: ${(r.counts[sp.id]||0).toLocaleString()}`;legend.append(item)}}}catch{}},5000);
+ refreshSavedConfigs().catch(()=>{});refreshRules().catch(()=>{});request('/api/config').then(c=>{if($('species-json'))$('species-json').value=JSON.stringify(c.species||[],null,2);state.speciesColors=speciesPalette(c.species||[]);syncConfigControls(c)}).catch(()=>{});setInterval(async()=>{try{const r=await request('/api/species');if($('species-counts'))$('species-counts').textContent='Численность видов: '+r.species.map(x=>`${x.name}: ${r.counts[x.id]||0}`).join(' · ');const legend=$('species-legend');if(legend){legend.replaceChildren();for(const sp of r.species){const item=document.createElement('span');item.style.color=sp.color;item.style.marginRight='12px';item.textContent=`● ${sp.name}: ${(r.counts[sp.id]||0).toLocaleString()}`;legend.append(item)}}}catch{}},5000);
+});
+
+// v0.4: schema-driven species editor. Editing is outside the simulation hot loop.
+const speciesFieldsV4 = [
+  ['name','Название','text'],['description','Описание','text'],['color','Цвет','color'],
+  ['initialPercent','Начальная доля, %','number'],['maxPopulationPercent','Лимит популяции, % (0=без лимита)','number'],
+  ['energyGain','Бонус энергии при охоте','number'],['maxEnergy','Максимум энергии','number'],
+  ['stamina','Максимальная выносливость','number'],['staminaDrain','Расход выносливости за поколение','number'],['staminaRecovery','Восстановление выносливости','number'],['huntStaminaCost','Выносливость на охоту','number'],['reproductionStaminaCost','Выносливость на размножение','number'],
+  ['reproductionCost','Стоимость размножения','number'],['mutationRate','Частота мутаций','number'],['mutationStrength','Сила мутаций','number'],
+  ['energyDrain','Расход энергии','number'],['energyRecovery','Восстановление энергии','number'],
+  ['canReproduce','Размножение','checkbox'],['canConsume','Охота','checkbox'],
+  ['huntGain','Энергия за добычу','number'],['huntDamage','Сила охоты','number'],['protection','Защита от охоты','number']
+];
+let speciesDraftV4 = [], traitDraftV4 = [];
+function v4Field(label,key,value,type='number'){
+  const wrap=document.createElement('label');wrap.className='field-label';wrap.textContent=label;
+  const input=document.createElement('input');input.dataset.key=key;input.type=type;
+  if(type==='checkbox')input.checked=!!value;else input.value=value??'';
+  wrap.append(input);return wrap;
+}
+function renderSpeciesV4(){
+  const root=$('species-editor');if(!root)return;root.replaceChildren();
+  for(const sp of speciesDraftV4){
+    const card=document.createElement('details');card.className='species-card';card.open=true;
+    const summary=document.createElement('summary');summary.textContent=`${sp.name||'Новый вид'} · ID ${sp.id}`;card.append(summary);
+    const grid=document.createElement('div');grid.className='species-fields';
+    for(const [key,label,type] of speciesFieldsV4)grid.append(v4Field(label,key,sp[key],type));
+    const food=document.createElement('div');food.className='food-mask-editor';const foodTitle=document.createElement('strong');foodTitle.textContent='Питание: какие виды можно поглощать';food.append(foodTitle);
+    for(const prey of speciesDraftV4){const lab=document.createElement('label');lab.className='check-label';const cb=document.createElement('input');cb.type='checkbox';cb.dataset.foodId=prey.id;cb.checked=!!(Number(sp.foodMask||0)&(1<<prey.id));lab.append(cb,document.createTextNode(prey.name||`Вид ${prey.id}`));food.append(lab)}grid.append(food);
+    for(const td of traitDraftV4){grid.append(v4Field(`Характеристика: ${td.name}`,`trait:${td.key}`,sp.traits?.[td.key]??td.default,'number'))}
+    card.append(grid);
+    const del=document.createElement('button');del.className='action danger';del.textContent='Удалить вид';del.onclick=()=>{speciesDraftV4=collectSpeciesV4().filter(x=>x.id!==sp.id);renderSpeciesV4()};card.append(del);
+    root.append(card);
+  }
+  const traits=$('trait-definitions');if(traits){traits.replaceChildren();for(const td of traitDraftV4){const row=document.createElement('div');row.className='system-line';const label=document.createElement('span');label.textContent=`${td.name} (${td.key}) · ${td.min}…${td.max}`;const del=document.createElement('button');del.className='tiny-icon';del.textContent='×';del.onclick=()=>{traitDraftV4=traitDraftV4.filter(x=>x.key!==td.key);for(const sp of speciesDraftV4)delete sp.traits?.[td.key];renderSpeciesV4()};row.append(label,del);traits.append(row)}}
+}
+function collectSpeciesV4(){
+  const cards=[...$('species-editor').querySelectorAll('.species-card')];
+  return cards.map((card,i)=>{const old=speciesDraftV4[i];const sp={...old,traits:{...(old.traits||{})}};for(const input of card.querySelectorAll('input[data-key]')){const key=input.dataset.key;const val=input.type==='checkbox'?input.checked:input.type==='number'?Number(input.value):input.value;if(key.startsWith('trait:'))sp.traits[key.slice(6)]=val;else sp[key]=val;}let mask=0;for(const cb of card.querySelectorAll('input[data-food-id]'))if(cb.checked)mask|=(1<<Number(cb.dataset.foodId));sp.foodMask=mask;return sp;});
+}
+function loadSpeciesEditorV4(cfg){speciesDraftV4=(cfg.species||[]).map(x=>({...x,traits:{...(x.traits||{})}}));traitDraftV4=(cfg.traitDefinitions||[]).map(x=>({...x}));renderSpeciesV4();}
+function addSpeciesV4(){speciesDraftV4=collectSpeciesV4();if(speciesDraftV4.length>=8){toast('Поддерживается максимум 8 видов');return}const used=new Set(speciesDraftV4.map(x=>x.id));let id=0;while(used.has(id))id++;speciesDraftV4.push({id,name:`Вид ${id}`,description:'Пользовательский вид',color:'#d4a5ff',canReproduce:true,canConsume:false,foodMask:0,energyGain:0.2,initialPercent:0,maxPopulationPercent:25,maxEnergy:1,stamina:1,staminaDrain:0.001,reproductionCost:0.08,mutationRate:0.001,mutationStrength:0.1,energyDrain:0.001,energyRecovery:0.0002,huntGain:0.2,huntDamage:0.2,protection:0.05,traits:{}});renderSpeciesV4()}
+async function applySpeciesV4(){const species=collectSpeciesV4();const total=species.reduce((a,x)=>a+Number(x.initialPercent||0),0);if(total>100.001)throw new Error('Сумма начального распределения видов не должна превышать 100%');await post('/api/config',{species,traitDefinitions:traitDraftV4});speciesDraftV4=species;state.speciesColors=speciesPalette(species);$('species-json').value=JSON.stringify(species,null,2);toast('Характеристики видов применены без перезапуска');}
+window.addEventListener('DOMContentLoaded',()=>{
+  const originalLoad=request('/api/config').then(loadSpeciesEditorV4).catch(()=>{});
+  $('add-species-v4')?.addEventListener('click',addSpeciesV4);
+  $('add-trait-v4')?.addEventListener('click',()=>{speciesDraftV4=collectSpeciesV4();const key=$('trait-key').value.trim(),name=$('trait-name').value.trim();if(!/^[a-zA-Z][a-zA-Z0-9_]{0,47}$/.test(key)||!name){toast('Укажи название и ключ характеристики (латиница)');return}if(traitDraftV4.some(x=>x.key===key)){toast('Такая характеристика уже существует');return}const td={key,name,description:$('trait-description').value,min:Number($('trait-min').value),max:Number($('trait-max').value),default:0};if(td.min>td.max){toast('Минимум больше максимума');return}traitDraftV4.push(td);for(const sp of speciesDraftV4){sp.traits??={};sp.traits[key]=td.default}renderSpeciesV4();});
+  $('apply-species-v3')?.addEventListener('click',()=>applySpeciesV4().catch(e=>toast(e.message)));
+  setInterval(async()=>{try{const r=await request('/api/species');const stats=r.statistics||[];const root=$('species-statistics');if(root){root.replaceChildren();for(const x of stats){const row=document.createElement('div');row.className='species-stat-row';row.textContent=`${x.name}: ${x.count.toLocaleString()} (${x.populationPercent.toFixed(1)}%) · рожд. ${x.births} · смерт. ${x.deaths} · съедено ${x.eaten} · ср. энергия ${x.averageEnergy.toFixed(3)}`;root.append(row)}}}catch{}},4000);
 });

@@ -43,6 +43,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/rules/", s.handleRuleItem)
 	s.mux.HandleFunc("/api/rules/activate", s.handleActivateRule)
 	s.mux.HandleFunc("/api/species", s.handleSpecies)
+	s.mux.HandleFunc("/api/species/stats", s.handleSpeciesStats)
 	s.mux.HandleFunc("/api/frame", s.handleFrame)
 	s.mux.HandleFunc("/api/cells/", s.handleCell)
 	s.mux.HandleFunc("/api/control/start", s.handleStart)
@@ -70,17 +71,18 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, s.engine.Config())
 	case http.MethodPost:
 		var req struct {
-			TargetTPS         *float64          `json:"targetTps"`
-			Workers           *int              `json:"workers"`
-			MutationRate      *float64          `json:"mutationRate"`
-			MutationStrength  *float64          `json:"mutationStrength"`
-			SurvivalThreshold *float64          `json:"survivalThreshold"`
-			BirthThreshold    *float64          `json:"birthThreshold"`
-			EnergyDrain       *float64          `json:"energyDrain"`
-			EnergyRecovery    *float64          `json:"energyRecovery"`
-			InitialMode       *string           `json:"initialMode"`
-			Species           *[]engine.Species `json:"species"`
-			BackendMode       *string           `json:"backendMode"`
+			TargetTPS         *float64                  `json:"targetTps"`
+			Workers           *int                      `json:"workers"`
+			MutationRate      *float64                  `json:"mutationRate"`
+			MutationStrength  *float64                  `json:"mutationStrength"`
+			SurvivalThreshold *float64                  `json:"survivalThreshold"`
+			BirthThreshold    *float64                  `json:"birthThreshold"`
+			EnergyDrain       *float64                  `json:"energyDrain"`
+			EnergyRecovery    *float64                  `json:"energyRecovery"`
+			InitialMode       *string                   `json:"initialMode"`
+			Species           *[]engine.Species         `json:"species"`
+			TraitDefinitions  *[]engine.TraitDefinition `json:"traitDefinitions"`
+			BackendMode       *string                   `json:"backendMode"`
 		}
 		if err := decodeJSON(r, &req); err != nil {
 			writeError(w, 400, err)
@@ -116,6 +118,9 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.Species != nil {
 			c.Species = *req.Species
+		}
+		if req.TraitDefinitions != nil {
+			c.TraitDefinitions = *req.TraitDefinitions
 		}
 		if req.BackendMode != nil {
 			c.BackendMode = *req.BackendMode
@@ -303,6 +308,14 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	_, _ = fmt.Fprintf(w, "# HELP neural_life_running Whether the engine is running.\n# TYPE neural_life_running gauge\nneural_life_running %d\n", boolInt(st.Running))
 	_, _ = fmt.Fprintf(w, "# HELP neural_life_actual_tps Observed completed generations per second, including scheduler wait time.\n# TYPE neural_life_actual_tps gauge\nneural_life_actual_tps %f\n", st.ActualTPS)
 	_, _ = fmt.Fprintf(w, "# HELP neural_life_gpu_active Whether CUDA inference is active.\n# TYPE neural_life_gpu_active gauge\nneural_life_gpu_active %d\n", boolInt(st.Backend == "CUDA"))
+	stats := s.engine.SpeciesStatistics()
+	_, _ = fmt.Fprintln(w, "# HELP neural_life_species_population Living cells by species ID.\n# TYPE neural_life_species_population gauge")
+	_, _ = fmt.Fprintln(w, "# HELP neural_life_species_births_total Cumulative births by species ID.\n# TYPE neural_life_species_births_total counter")
+	_, _ = fmt.Fprintln(w, "# HELP neural_life_species_deaths_total Cumulative deaths by species ID.\n# TYPE neural_life_species_deaths_total counter")
+	_, _ = fmt.Fprintln(w, "# HELP neural_life_species_eaten_total Cells eaten by predators of species ID.\n# TYPE neural_life_species_eaten_total counter")
+	for _, item := range stats {
+		_, _ = fmt.Fprintf(w, "neural_life_species_population{species_id=\"%d\"} %d\nneural_life_species_births_total{species_id=\"%d\"} %d\nneural_life_species_deaths_total{species_id=\"%d\"} %d\nneural_life_species_eaten_total{species_id=\"%d\"} %d\n", item.ID, item.Count, item.ID, item.Births, item.ID, item.Deaths, item.ID, item.Eaten)
+	}
 }
 
 func decodeJSON(r *http.Request, v any) error {
@@ -548,7 +561,14 @@ func (s *Server) handleSpecies(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c := s.engine.Config()
-	writeJSON(w, 200, map[string]any{"species": c.Species, "counts": s.engine.SpeciesCounts()})
+	writeJSON(w, 200, map[string]any{"species": c.Species, "counts": s.engine.SpeciesCounts(), "statistics": s.engine.SpeciesStatistics(), "traitDefinitions": c.TraitDefinitions})
+}
+func (s *Server) handleSpeciesStats(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		methodNotAllowed(w)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"items": s.engine.SpeciesStatistics()})
 }
 
 func (s *Server) restoreActiveRule() {

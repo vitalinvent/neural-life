@@ -6,8 +6,8 @@ command -v docker >/dev/null || { echo "Docker is required." >&2; exit 1; }
 command -v kubectl >/dev/null || { echo "kubectl is required." >&2; exit 1; }
 command -v k3s >/dev/null || { echo "Run this script on the K3s GPU worker aidev." >&2; exit 1; }
 
-ENGINE_IMAGE="neural-life:0.3.0"
-GPU_IMAGE="neural-life-gpu:0.3.0"
+ENGINE_IMAGE="neural-life:0.4.1"
+GPU_IMAGE="neural-life-gpu:0.4.1"
 
 echo "[1/6] Running Go tests"
 go test ./...

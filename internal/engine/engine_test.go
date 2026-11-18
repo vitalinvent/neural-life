@@ -227,6 +227,40 @@ func TestV3SpeciesAndFrame(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestNLF2FrameUsesThreeByteCellStrideAndPreservesSpecies(t *testing.T) {
+	cfg := Config{Width: 8, Height: 8, Workers: 1, InitialDensity: 0, TargetTPS: 1, Seed: 9, CheckpointDir: t.TempDir(), BackendMode: "cpu"}
+	e, err := New(cfg, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+
+	e.mu.Lock()
+	e.states[0] = CellState{Alive: true, Species: 2, Energy: 0.5}
+	e.states[1] = CellState{Alive: false, Species: 1, Energy: 0.25}
+	e.states[8] = CellState{Alive: true, Species: 1, Energy: 0.75}
+	e.states[63] = CellState{Alive: true, Species: 2, Energy: 1}
+	e.mu.Unlock()
+
+	frame := e.Frame()
+	if len(frame) != 20+64*3 {
+		t.Fatalf("NLF2 frame size mismatch: %d", len(frame))
+	}
+	checks := []struct {
+		cell    int
+		alive   byte
+		energy  byte
+		species byte
+	}{{0, 1, 127, 2}, {1, 0, 63, 1}, {8, 1, 191, 1}, {63, 1, 255, 2}}
+	for _, check := range checks {
+		off := 20 + check.cell*3
+		if frame[off] != check.alive || frame[off+1] != check.energy || frame[off+2] != check.species {
+			t.Errorf("cell %d serialized incorrectly: got [%d %d %d], want [%d %d %d]", check.cell, frame[off], frame[off+1], frame[off+2], check.alive, check.energy, check.species)
+		}
+	}
+}
+
 func TestV3RuleCompileAndApplyConfig(t *testing.T) {
 	cfg := Config{Width: 8, Height: 8, Workers: 1, InitialDensity: 0.2, TargetTPS: 1, MutationRate: 0, Seed: 4, CheckpointDir: t.TempDir(), BackendMode: "cpu"}
 	e, err := New(cfg, 1024)
@@ -271,7 +305,7 @@ func TestStrictGPUDoesNotRunCPUWhenUnavailable(t *testing.T) {
 	}
 }
 
-func TestV3CheckpointPersistsSpeciesAndRuleSource(t *testing.T) {
+func TestV4CheckpointPersistsSpeciesTraitsStaminaAndRuleSource(t *testing.T) {
 	dir := t.TempDir()
 	cfg := Config{Width: 8, Height: 8, Workers: 1, InitialDensity: 0.4, TargetTPS: 1, MutationRate: 0, Seed: 91, CheckpointDir: dir, BackendMode: "cpu"}
 	src, err := New(cfg, 1024)
@@ -279,6 +313,16 @@ func TestV3CheckpointPersistsSpeciesAndRuleSource(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer src.Close()
+	cfg.Species = DefaultSpecies()
+	cfg.Species[2].FoodMask = 7
+	cfg.Species[2].MaxPopulationPercent = 18
+	cfg.Species[2].HuntGain = 0.73
+	cfg.Species[2].Protection = 0.42
+	cfg.Species[0].Traits = map[string]float64{"toxicity": 0.65}
+	cfg.TraitDefinitions = []TraitDefinition{{Key: "toxicity", Name: "Ядовитость", Default: 0.2, Min: 0, Max: 1}}
+	if err = src.Reset(cfg); err != nil {
+		t.Fatal(err)
+	}
 	if err = src.SetInteractionRule("when neighbor_species == 1: energy += 0.01", true); err != nil {
 		t.Fatal(err)
 	}
@@ -289,7 +333,11 @@ func TestV3CheckpointPersistsSpeciesAndRuleSource(t *testing.T) {
 	if err = src.UpdateLiveConfig(c); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = src.SaveCheckpoint(dir, "v3"); err != nil {
+	src.births[0], src.deaths[2], src.eaten[2] = 101, 22, 17
+	src.mu.Lock()
+	src.states[0].Stamina = 0.37
+	src.mu.Unlock()
+	if _, err = src.SaveCheckpoint(dir, "v4"); err != nil {
 		t.Fatal(err)
 	}
 	dst, err := New(cfg, 1024)
@@ -297,23 +345,35 @@ func TestV3CheckpointPersistsSpeciesAndRuleSource(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer dst.Close()
-	if err = dst.LoadCheckpoint(dir, "v3"); err != nil {
+	if err = dst.LoadCheckpoint(dir, "v4"); err != nil {
 		t.Fatal(err)
 	}
 	got := dst.Config()
 	if !got.RuleEnabled || got.ActiveRuleCode == "" || got.ActiveRuleID == nil || *got.ActiveRuleID != 7 || got.ActiveRuleVersion != 3 {
 		t.Fatalf("active rule metadata not restored: %+v", got)
 	}
-	if len(got.Species) != 3 || got.Species[2].FoodMask != 1 {
+	if len(got.Species) != 3 || got.Species[2].FoodMask != 7 || got.Species[2].MaxPopulationPercent != 18 || got.Species[2].HuntGain != 0.73 || got.Species[2].Protection != 0.42 {
 		t.Fatalf("species settings not restored: %+v", got.Species)
+	}
+	if len(got.TraitDefinitions) != 1 || got.Species[0].Traits["toxicity"] != 0.65 {
+		t.Fatalf("custom traits not restored: %+v %+v", got.TraitDefinitions, got.Species[0].Traits)
 	}
 	if len(dst.ruleProgram.Ops) != 1 {
 		t.Fatalf("compiled rule not restored: %+v", dst.ruleProgram)
 	}
+	if dst.states[0].Stamina < 0.369 || dst.states[0].Stamina > 0.371 {
+		t.Fatalf("per-cell stamina not restored: %v", dst.states[0].Stamina)
+	}
+	if dst.births[0] != 101 || dst.deaths[2] != 22 || dst.eaten[2] != 17 {
+		t.Fatalf("species event counters not restored: births=%v deaths=%v eaten=%v", dst.births, dst.deaths, dst.eaten)
+	}
 }
 
 func TestInitialFillModesPreserveUniformAndRandomizeSpecies(t *testing.T) {
-	base := Config{Width: 64, Height: 64, Workers: 1, InitialDensity: 1, TargetTPS: 1, MutationRate: 0, Seed: 1234, CheckpointDir: t.TempDir(), BackendMode: "cpu"}
+	if got := normalizeConfig(Config{}).InitialMode; got != "random" {
+		t.Fatalf("new default initial mode = %q, want random", got)
+	}
+	base := Config{Width: 64, Height: 64, Workers: 1, InitialDensity: 1, TargetTPS: 1, MutationRate: 0, Seed: 1234, CheckpointDir: t.TempDir(), BackendMode: "cpu", InitialMode: "uniform"}
 	uniform, err := New(base, 10000)
 	if err != nil {
 		t.Fatal(err)
@@ -408,8 +468,40 @@ func TestLoadsLegacyV1CheckpointAsSpeciesZero(t *testing.T) {
 		t.Fatalf("generation not restored: %d", dst.Status().Generation)
 	}
 	for i, st := range dst.states {
+		if st.Stamina != speciesByID(dst.cfg, 0).Stamina {
+			t.Fatalf("legacy cell %d should receive default stamina, got %v", i, st.Stamina)
+		}
 		if st.Species != 0 {
 			t.Fatalf("legacy cell %d should default to species 0, got %d", i, st.Species)
 		}
+	}
+}
+
+func TestV4SpeciesTraitsApplyLiveAndValidatePopulationCap(t *testing.T) {
+	cfg := testConfig(t.TempDir())
+	cfg.BackendMode = "cpu"
+	cfg.Species = DefaultSpecies()
+	e, err := New(cfg, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	c := e.Config()
+	c.TraitDefinitions = []TraitDefinition{{Key: "armor", Name: "Броня", Default: 0.2, Min: 0, Max: 1}}
+	c.Species[0].Traits = map[string]float64{"armor": 0.7}
+	c.Species[0].MaxPopulationPercent = 60
+	c.Species[2].FoodMask = 7
+	c.Species[2].MutationRate = 0
+	if err = e.UpdateLiveConfig(c); err != nil {
+		t.Fatal(err)
+	}
+	got := e.Config()
+	if got.Species[0].Traits["armor"] != 0.7 || got.Species[0].MaxPopulationPercent != 60 || got.Species[2].MutationRate != 0 {
+		t.Fatalf("live species config lost: %+v", got.Species)
+	}
+	bad := got
+	bad.TraitDefinitions = []TraitDefinition{{Key: "armor", Name: "Броня", Default: 0.2, Min: 0, Max: 0.5}}
+	if err = e.UpdateLiveConfig(bad); err == nil {
+		t.Fatal("expected out-of-range custom trait to be rejected")
 	}
 }

@@ -17,18 +17,22 @@ import (
 	"neural-life/internal/rules"
 )
 
-const checkpointVersion uint16 = 2
+const checkpointVersion uint16 = 4
 const stateRecordBytesV1 = 1 + 4 + 4 + 16*4
-const stateRecordBytes = 1 + 1 + 4 + 4 + 16*4
+const stateRecordBytes = 1 + 1 + 4 + 4 + 4 + 16*4
+const stateRecordBytesV3 = 1 + 1 + 4 + 4 + 16*4
 
 type checkpointHeader struct {
-	Version     uint16 `json:"version"`
-	InputSize   int    `json:"inputSize"`
-	HiddenSize  int    `json:"hiddenSize"`
-	OutputSize  int    `json:"outputSize"`
-	WeightCount int    `json:"weightCount"`
-	Config      Config `json:"config"`
-	Generation  uint64 `json:"generation"`
+	Version     uint16    `json:"version"`
+	InputSize   int       `json:"inputSize"`
+	HiddenSize  int       `json:"hiddenSize"`
+	OutputSize  int       `json:"outputSize"`
+	WeightCount int       `json:"weightCount"`
+	Config      Config    `json:"config"`
+	Generation  uint64    `json:"generation"`
+	Births      [8]uint64 `json:"births,omitempty"`
+	Deaths      [8]uint64 `json:"deaths,omitempty"`
+	Eaten       [8]uint64 `json:"eaten,omitempty"`
 }
 
 func SafeCheckpointName(name string) (string, error) {
@@ -76,7 +80,7 @@ func (e *Engine) SaveCheckpoint(dir, name string) (string, error) {
 	}()
 
 	e.mu.RLock()
-	header := checkpointHeader{Version: checkpointVersion, InputSize: InputSize, HiddenSize: HiddenSize, OutputSize: OutputSize, WeightCount: WeightCount, Config: e.cfg, Generation: e.generation}
+	header := checkpointHeader{Version: checkpointVersion, InputSize: InputSize, HiddenSize: HiddenSize, OutputSize: OutputSize, WeightCount: WeightCount, Config: e.cfg, Generation: e.generation, Births: e.births, Deaths: e.deaths, Eaten: e.eaten}
 	states := e.states
 	weights := e.weights
 	meta, err := json.Marshal(header)
@@ -125,8 +129,9 @@ func (e *Engine) SaveCheckpoint(dir, name string) (string, error) {
 		}
 		buf[used+1] = s.Species
 		binary.LittleEndian.PutUint32(buf[used+2:], math.Float32bits(s.Energy))
-		binary.LittleEndian.PutUint32(buf[used+6:], s.Age)
-		p := used + 10
+		binary.LittleEndian.PutUint32(buf[used+6:], math.Float32bits(s.Stamina))
+		binary.LittleEndian.PutUint32(buf[used+10:], s.Age)
+		p := used + 14
 		for _, v := range s.Memory {
 			binary.LittleEndian.PutUint32(buf[p:], math.Float32bits(v))
 			p += 4
@@ -180,22 +185,100 @@ func (e *Engine) SaveCheckpoint(dir, name string) (string, error) {
 // checkpoint format. It checks key presence, not zero values, so a user can
 // intentionally persist settings such as mutationStrength=0 or energyDrain=0.
 func normalizeCheckpointConfig(meta []byte, cfg Config) Config {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(meta, &fields); err == nil {
-		if _, ok := fields["mutationStrength"]; !ok {
-			cfg.MutationStrength = 0.12
+	// Check actual nested Config keys so intentional zero values survive restore.
+	var root map[string]json.RawMessage
+	var configRaw map[string]json.RawMessage
+	if json.Unmarshal(meta, &root) == nil {
+		if raw, ok := root["config"]; ok {
+			_ = json.Unmarshal(raw, &configRaw)
 		}
-		if _, ok := fields["survivalThreshold"]; !ok {
-			cfg.SurvivalThreshold = -0.88
-		}
-		if _, ok := fields["birthThreshold"]; !ok {
-			cfg.BirthThreshold = 0.65
-		}
-		if _, ok := fields["energyDrain"]; !ok {
-			cfg.EnergyDrain = 0.0015
-		}
-		if _, ok := fields["energyRecovery"]; !ok {
-			cfg.EnergyRecovery = 0.00015
+	}
+	if configRaw == nil {
+		configRaw = root
+	}
+	if _, ok := configRaw["mutationStrength"]; !ok {
+		cfg.MutationStrength = 0.12
+	}
+	if _, ok := configRaw["survivalThreshold"]; !ok {
+		cfg.SurvivalThreshold = -0.88
+	}
+	if _, ok := configRaw["birthThreshold"]; !ok {
+		cfg.BirthThreshold = 0.65
+	}
+	if _, ok := configRaw["energyDrain"]; !ok {
+		cfg.EnergyDrain = 0.0015
+	}
+	if _, ok := configRaw["energyRecovery"]; !ok {
+		cfg.EnergyRecovery = 0.00015
+	}
+
+	// Fill fields absent from pre-v0.4 species records while preserving explicit zero values.
+	if rawSpecies, ok := configRaw["species"]; ok {
+		var records []map[string]json.RawMessage
+		if json.Unmarshal(rawSpecies, &records) == nil {
+			defaults := DefaultSpecies()
+			for i := range cfg.Species {
+				var rec map[string]json.RawMessage
+				if i < len(records) {
+					rec = records[i]
+				} else {
+					rec = map[string]json.RawMessage{}
+				}
+				for _, d := range defaults {
+					if d.ID != cfg.Species[i].ID {
+						continue
+					}
+					if _, ok := rec["maxEnergy"]; !ok {
+						cfg.Species[i].MaxEnergy = d.MaxEnergy
+					}
+					if _, ok := rec["stamina"]; !ok {
+						cfg.Species[i].Stamina = d.Stamina
+					}
+					if _, ok := rec["reproductionCost"]; !ok {
+						cfg.Species[i].ReproductionCost = d.ReproductionCost
+					}
+					if _, ok := rec["mutationRate"]; !ok {
+						cfg.Species[i].MutationRate = d.MutationRate
+					}
+					if _, ok := rec["mutationStrength"]; !ok {
+						cfg.Species[i].MutationStrength = d.MutationStrength
+					}
+					if _, ok := rec["energyDrain"]; !ok {
+						cfg.Species[i].EnergyDrain = d.EnergyDrain
+					}
+					if _, ok := rec["energyRecovery"]; !ok {
+						cfg.Species[i].EnergyRecovery = d.EnergyRecovery
+					}
+					if _, ok := rec["huntGain"]; !ok {
+						cfg.Species[i].HuntGain = cfg.Species[i].EnergyGain
+						if cfg.Species[i].HuntGain == 0 {
+							cfg.Species[i].HuntGain = d.HuntGain
+						}
+					}
+					if _, ok := rec["huntDamage"]; !ok {
+						cfg.Species[i].HuntDamage = d.HuntDamage
+					}
+					if _, ok := rec["protection"]; !ok {
+						cfg.Species[i].Protection = d.Protection
+					}
+					if _, ok := rec["maxPopulationPercent"]; !ok {
+						cfg.Species[i].MaxPopulationPercent = d.MaxPopulationPercent
+					}
+					if _, ok := rec["staminaDrain"]; !ok {
+						cfg.Species[i].StaminaDrain = d.StaminaDrain
+					}
+					if _, ok := rec["staminaRecovery"]; !ok {
+						cfg.Species[i].StaminaRecovery = d.StaminaRecovery
+					}
+					if _, ok := rec["huntStaminaCost"]; !ok {
+						cfg.Species[i].HuntStaminaCost = d.HuntStaminaCost
+					}
+					if _, ok := rec["reproductionStaminaCost"]; !ok {
+						cfg.Species[i].ReproductionStaminaCost = d.ReproductionStaminaCost
+					}
+					break
+				}
+			}
 		}
 	}
 	return normalizeConfig(cfg)
@@ -223,7 +306,7 @@ func (e *Engine) LoadCheckpoint(dir, name string) error {
 		return errors.New("not a Neural Life checkpoint")
 	}
 	version := binary.LittleEndian.Uint16(fixed[4:6])
-	if version != 1 && version != checkpointVersion {
+	if version != 1 && version != 2 && version != 3 && version != checkpointVersion {
 		return fmt.Errorf("unsupported checkpoint version %d", version)
 	}
 	metaLen := binary.LittleEndian.Uint32(fixed[6:10])
@@ -275,6 +358,8 @@ func (e *Engine) LoadCheckpoint(dir, name string) error {
 	recordBytes := stateRecordBytes
 	if version == 1 {
 		recordBytes = stateRecordBytesV1
+	} else if version < 4 {
+		recordBytes = stateRecordBytesV3
 	}
 	record := make([]byte, recordBytes)
 	alive := 0
@@ -283,12 +368,19 @@ func (e *Engine) LoadCheckpoint(dir, name string) error {
 			_ = gz.Close()
 			return fmt.Errorf("read cell state %d: %w", i, err)
 		}
-		species, energyOff, ageOff, memoryOff := uint8(0), 1, 5, 9
+		species, energyOff, staminaOff, ageOff, memoryOff := uint8(0), 1, -1, 5, 9
 		if version >= 2 {
 			species = record[1]
 			energyOff, ageOff, memoryOff = 2, 6, 10
 		}
-		s := CellState{Alive: record[0] != 0, Species: species, Energy: math.Float32frombits(binary.LittleEndian.Uint32(record[energyOff : energyOff+4])), Age: binary.LittleEndian.Uint32(record[ageOff : ageOff+4])}
+		if version >= 4 {
+			staminaOff, ageOff, memoryOff = 6, 10, 14
+		}
+		stamina := speciesByID(cfg, species).Stamina
+		if staminaOff >= 0 {
+			stamina = math.Float32frombits(binary.LittleEndian.Uint32(record[staminaOff : staminaOff+4]))
+		}
+		s := CellState{Alive: record[0] != 0, Species: species, Energy: math.Float32frombits(binary.LittleEndian.Uint32(record[energyOff : energyOff+4])), Stamina: stamina, Age: binary.LittleEndian.Uint32(record[ageOff : ageOff+4])}
 		p := memoryOff
 		for j := 0; j < 16; j++ {
 			s.Memory[j] = math.Float32frombits(binary.LittleEndian.Uint32(record[p : p+4]))
@@ -321,6 +413,7 @@ func (e *Engine) LoadCheckpoint(dir, name string) error {
 
 	e.mu.Lock()
 	e.cfg = cfg
+	e.speciesTable = makeSpeciesTable(cfg)
 	e.ruleProgram = ruleProgram
 	e.states = states
 	e.nextStates = make([]CellState, n)
@@ -328,6 +421,9 @@ func (e *Engine) LoadCheckpoint(dir, name string) error {
 	e.birthScore = make([]float32, n)
 	e.birthDir = make([]uint8, n)
 	e.generation = h.Generation
+	e.births = h.Births
+	e.deaths = h.Deaths
+	e.eaten = h.Eaten
 	e.alive = alive
 	e.predatorAlive = 0
 	e.speciesCounts = [8]int{}

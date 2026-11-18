@@ -14,7 +14,7 @@
   <header class="topbar">
     <a class="brand" href="/" aria-label="Neural Aquarium">
       <span class="brand-mark"><span></span><span></span><span></span><span></span></span>
-      <span><strong>NEURAL <em>AQUARIUM</em></strong><small>EVOLUTION LAB <i>0.3</i></small></span>
+      <span><strong>NEURAL <em>AQUARIUM</em></strong><small>EVOLUTION LAB <i>0.4.1</i></small></span>
     </a>
     <div class="top-stats">
       <div class="stat"><small>ПОКОЛЕНИЕ</small><b id="generation">0</b></div>
@@ -66,6 +66,7 @@
       <div class="metric-grid">
         <div class="metric"><small>ВОЗРАСТ</small><b id="cell-age">—</b></div>
         <div class="metric"><small>ЭНЕРГИЯ</small><b id="cell-energy">—</b></div>
+        <div class="metric"><small>ВЫНОСЛИВОСТЬ</small><b id="cell-stamina">—</b></div>
         <div class="metric"><small>ПАРАМЕТРЫ</small><b id="cell-weights-count">—</b></div>
         <div class="metric"><small>СРЕДНИЙ |ВЕС|</small><b id="weight-mean">—</b></div>
       </div>
@@ -100,7 +101,7 @@
       <div class="preset-row"><button data-grid="256">256²</button><button data-grid="512">512²</button><button data-grid="768">768²</button><button data-grid="1024">1024²</button></div>
       <div class="two-cols"><label class="field-label">Ширина<input id="grid-width" type="number" min="4" max="1024" value="256"></label><label class="field-label">Высота<input id="grid-height" type="number" min="4" max="1024" value="256"></label></div>
       <label class="range-label"><span>Начальная плотность</span><output id="density-value">18%</output><input id="density" type="range" min="0" max="1" step="0.01" value="0.18"></label>
-      <label class="field-label">Seed<input id="seed" type="number" value="42"></label><label class="field-label">Первоначальное заполнение<select id="initial-mode"><option value="uniform">Одинаковое (совместимый режим)</option><option value="random">Рандомизированное</option></select></label>
+      <label class="field-label">Seed<input id="seed" type="number" value="42"></label><label class="field-label">Первоначальное заполнение<select id="initial-mode"><option value="random" selected>Смешанные виды по начальным долям (рекомендуется)</option><option value="uniform">Только обычные клетки (совместимый режим)</option></select></label>
       <button id="reset-btn" class="full-button danger">Создать новое поле</button>
       <p class="note">Новое поле заменит текущее. Сохрани checkpoint перед сбросом. На RTX 3050 6 ГБ начни с 512×512; 768×768 и 1024×1024 могут потребовать снижения GPU batch или перехода на CPU.</p>
     </section>
@@ -114,10 +115,18 @@
     </section>
     <section class="settings-section">
       <div class="section-title"><span>03</span><h3>ВИДЫ КЛЕТОК</h3></div>
-      <label class="field-label">Распределение и свойства видов (JSON)<textarea id="species-json" rows="10" spellcheck="false"></textarea></label>
-      <button id="apply-species-v3" class="full-button">Применить виды</button>
+      <div id="species-editor" class="species-editor"></div>
+      <div class="button-row"><button id="add-species-v4" class="action">＋ Добавить вид</button><button id="apply-species-v3" class="full-button">Применить виды</button></div>
+      <h4>Пользовательские характеристики для всех видов</h4>
+      <div class="two-cols"><label class="field-label">Ключ<input id="trait-key" placeholder="toxicity"></label><label class="field-label">Название<input id="trait-name" placeholder="Ядовитость"></label></div>
+      <div class="two-cols"><label class="field-label">Мин.<input id="trait-min" type="number" value="0"></label><label class="field-label">Макс.<input id="trait-max" type="number" value="1"></label></div>
+      <label class="field-label">Описание<input id="trait-description" placeholder="Дополнительная характеристика"></label>
+      <button id="add-trait-v4" class="action">Добавить характеристику</button>
+      <div id="trait-definitions" class="trait-definitions"></div>
+      <details><summary>Расширенный JSON видов</summary><textarea id="species-json" rows="10" spellcheck="false"></textarea></details>
       <div id="species-counts" class="system-line"><span>Численность видов</span><b>—</b></div>
-      <p class="note">ID 0 — обычные, 1 — нейтральные, 2 — хищники. FoodMask: бит 0/1/2 разрешает охоту на соответствующий вид. InitialPercent задаёт начальное распределение.</p>
+      <div id="species-statistics" class="species-statistics"></div>
+      <p class="note">Ограничение: до 8 видов (ID 0–7). FoodMask — битовая маска добычи: 1=вид 0, 2=вид 1, 4=вид 2 и т.д. Лимит популяции задаётся в процентах от всего поля.</p>
     </section>
     <section class="settings-section">
       <div class="section-title"><span>04</span><h3>КОНФИГУРАЦИИ SQLITE</h3></div>
